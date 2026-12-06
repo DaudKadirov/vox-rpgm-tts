@@ -146,9 +146,15 @@ current_speaker_state = {
 history_log: deque = deque(maxlen=50)
 auto_hooked_games: list[dict] = []
 seen_game_dirs: set[str] = set()
-# Shared persistent HTTP connection pool (keeps TLS connection to Google Translate hot: ~0.14s instead of ~1.2s!)
+# Shared persistent HTTP connection pool (keeps TLS connections hot: ~0.14s instead of ~1.2s!)
 google_session = requests.Session()
-google_session.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=8))
+google_session.headers["User-Agent"] = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+google_session.mount("https://", HTTPAdapter(pool_connections=6, pool_maxsize=12))
+
+translator_cooldown_until: dict[str, float] = {}
 
 local_session = requests.Session()
 local_session.trust_env = False  # Never route 127.0.0.1 through system VPN/proxy
@@ -608,6 +614,93 @@ def needs_russian_translation(text: str) -> bool:
     return False
 
 
+def _call_translator_raw(text: str, src_lang: str, allow_mymemory: bool = True) -> str | None:
+    """Resilient 4-tier translator failover with automatic 10-min cooldown on HTTP 429/403."""
+    now = time.time()
+
+    def _is_cooled(name: str) -> bool:
+        return now < translator_cooldown_until.get(name, 0.0)
+
+    def _cooldown(name: str, sec: float = 600.0) -> None:
+        translator_cooldown_until[name] = time.time() + sec
+
+    # Tier 1: clients5.google.com (fast Chrome dictionary API, rarely rate-limited)
+    if not _is_cooled("clients5"):
+        try:
+            r = google_session.get(
+                "https://clients5.google.com/translate_a/t",
+                params={"client": "dict-chrome-ex", "sl": src_lang, "tl": "ru", "q": text},
+                timeout=(2.0, 4.0),
+            )
+            if r.status_code in (429, 403):
+                _cooldown("clients5")
+            elif r.status_code == 200:
+                data = r.json()
+                if isinstance(data, list) and data:
+                    first = data[0]
+                    out = first[0] if isinstance(first, list) and first else (first if isinstance(first, str) else "")
+                    if out and out.strip():
+                        return out.strip()
+        except Exception:
+            pass
+
+    # Tier 2: translate.googleapis.com (client=gtx)
+    if not _is_cooled("gtx"):
+        try:
+            r = google_session.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": src_lang, "tl": "ru", "dt": "t", "q": text},
+                timeout=(2.0, 4.0),
+            )
+            if r.status_code in (429, 403):
+                _cooldown("gtx")
+            elif r.status_code == 200:
+                data = r.json()
+                out = "".join(part[0] for part in (data[0] or []) if part and part[0]).strip()
+                if out:
+                    return out
+        except Exception:
+            pass
+
+    # Tier 3: translate.google.com (client=dict-chrome-ex)
+    if not _is_cooled("gdict"):
+        try:
+            r = google_session.get(
+                "https://translate.google.com/translate_a/single",
+                params={"client": "dict-chrome-ex", "sl": src_lang, "tl": "ru", "dt": "t", "q": text},
+                timeout=(2.0, 4.0),
+            )
+            if r.status_code in (429, 403):
+                _cooldown("gdict")
+            elif r.status_code == 200:
+                data = r.json()
+                out = "".join(part[0] for part in (data[0] or []) if part and part[0]).strip()
+                if out:
+                    return out
+        except Exception:
+            pass
+
+    # Tier 4: MyMemory independent free API (single lines <= 480 chars)
+    if allow_mymemory and len(text) <= 480 and not _is_cooled("mymemory"):
+        try:
+            pair = f"{'ja' if src_lang == 'ja' else 'en'}|ru"
+            r = google_session.get(
+                "https://api.mymemory.translated.net/get",
+                params={"q": text, "langpair": pair},
+                timeout=(2.0, 4.5),
+            )
+            if r.status_code in (429, 403):
+                _cooldown("mymemory")
+            elif r.status_code == 200:
+                out = ((r.json().get("responseData") or {}).get("translatedText") or "").strip()
+                if out and "MYMEMORY WARNING" not in out.upper():
+                    return out
+        except Exception:
+            pass
+
+    return None
+
+
 def translate_to_russian(text: str) -> str:
     if not text or not needs_russian_translation(text):
         return text
@@ -616,23 +709,13 @@ def translate_to_russian(text: str) -> str:
             translation_cache.move_to_end(text)
             return translation_cache[text]
     src_lang = "ja" if re.search(r"[\u3040-\u30ff]", text) else "auto"
-    try:
-        resp = google_session.get(
-            "https://translate.googleapis.com/translate_a/single",
-            params={"client": "gtx", "sl": src_lang, "tl": "ru", "dt": "t", "q": text},
-            timeout=(2.0, 3.5),
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        translated = "".join(part[0] for part in (data[0] or []) if part and part[0]).strip()
-        if translated:
-            with state_lock:
-                translation_cache[text] = translated
-                while len(translation_cache) > TRANS_CACHE_MAX:
-                    translation_cache.popitem(last=False)
-            return translated
-    except Exception as e:
-        app.logger.warning(f"Auto-translate failed, using original: {e}")
+    translated = _call_translator_raw(text, src_lang, allow_mymemory=True)
+    if translated:
+        with state_lock:
+            translation_cache[text] = translated
+            while len(translation_cache) > TRANS_CACHE_MAX:
+                translation_cache.popitem(last=False)
+        return translated
     return text
 
 
@@ -654,15 +737,8 @@ def translate_batch_to_russian(texts: list[str]) -> None:
     sep = "\n§§§\n"
     joined = sep.join(pending)
     src_lang = "ja" if re.search(r"[\u3040-\u30ff]", joined) else "auto"
-    try:
-        resp = google_session.get(
-            "https://translate.googleapis.com/translate_a/single",
-            params={"client": "gtx", "sl": src_lang, "tl": "ru", "dt": "t", "q": joined},
-            timeout=(2.0, 4.0),
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        full_ru = "".join(part[0] for part in (data[0] or []) if part and part[0])
+    full_ru = _call_translator_raw(joined, src_lang, allow_mymemory=False)
+    if full_ru:
         parts = [p.strip() for p in re.split(r"\s*§§§\s*", full_ru)]
         if len(parts) == len(pending):
             with state_lock:
@@ -672,8 +748,6 @@ def translate_batch_to_russian(texts: list[str]) -> None:
                 while len(translation_cache) > TRANS_CACHE_MAX:
                     translation_cache.popitem(last=False)
             return
-    except Exception:
-        pass
 
     # Safe per-item fallback if separator count didn't match
     for t in pending:
