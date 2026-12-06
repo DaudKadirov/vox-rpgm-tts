@@ -319,27 +319,25 @@
         }
     }
 
-    function collectUpcomingDialogues(maxCount) {
+    function collectUpcomingDialogues(maxCount, currentRawText) {
         const items = [];
         try {
             const interp = getActiveInterpreter();
             if (!interp || !Array.isArray(interp._list)) return items;
             const list = interp._list;
-            const startIdx = (interp._index || 0) + 1;
-            const baseIndent = list[interp._index] ? list[interp._index].indent : 0;
+            // IMPORTANT: by the time Window_Message.startMessage runs, command101 has ALREADY
+            // advanced interp._index to the NEXT command (often the very next 101!).
+            // Starting at interp._index (not +1) ensures Line #2 is NEVER skipped.
+            const startIdx = Math.max(0, interp._index || 0);
 
-            // Stop scanning at branches, choices, jumps, transfers, or end-of-event
-            const STOP_CODES = new Set([0, 102, 103, 104, 111, 112, 113, 115, 117, 119, 201, 353, 354, 411]);
+            // Only stop at true hard exits / map transfers / player choices
+            const STOP_CODES = new Set([0, 102, 103, 104, 115, 119, 201, 353, 354]);
 
             let i = startIdx;
-            const limit = Math.min(list.length, startIdx + 90);
+            const limit = Math.min(list.length, startIdx + 300);
             while (i < limit && items.length < maxCount) {
                 const cmd = list[i];
                 if (!cmd) break;
-                if (cmd.indent > baseIndent) {
-                    i++;
-                    continue;
-                }
                 if (STOP_CODES.has(cmd.code)) break;
 
                 if (cmd.code === 101) {
@@ -354,7 +352,7 @@
                         j++;
                     }
                     const rawText = lines.join("\n");
-                    if (rawText.trim()) {
+                    if (rawText.trim() && rawText !== currentRawText) {
                         items.push(detectSpeaker(rawText, speakerBox, faceName, faceIndex));
                     }
                     i = j;
@@ -366,13 +364,13 @@
         return items;
     }
 
-    function prefetchUpcoming() {
-        const upcoming = collectUpcomingDialogues(6);
+    function prefetchUpcoming(currentRawText) {
+        const upcoming = collectUpcomingDialogues(15, currentRawText);
         if (!upcoming.length) return;
         const now = Date.now();
         // Prune old signatures
         for (const [k, ts] of prefetchedRecent.entries()) {
-            if (now - ts > 60000) prefetchedRecent.delete(k);
+            if (now - ts > 120000) prefetchedRecent.delete(k);
         }
         const fresh = upcoming.filter((it) => {
             const sig = `${it.speaker}|${it.raw_text}`;
@@ -390,7 +388,7 @@
                     body: JSON.stringify({ items: fresh })
                 }).catch(() => {});
             } catch (_) {}
-        }, 120);
+        }, 40);
     }
 
     const _Window_Message_startMessage = Window_Message.prototype.startMessage;
@@ -412,7 +410,7 @@
                         : 0;
                 const payload = detectSpeaker(rawText, speakerBox, faceName, faceIndex);
                 speakViaRouter(payload);
-                prefetchUpcoming();
+                prefetchUpcoming(rawText);
             }
         } catch (_) {}
 

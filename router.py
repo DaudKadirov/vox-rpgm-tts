@@ -124,9 +124,9 @@ CORS(app)
 
 state_lock = threading.RLock()
 audio_cache: OrderedDict[tuple, tuple[bytes, str]] = OrderedDict()
-CACHE_MAX = 300
+CACHE_MAX = 500
 
-prefetch_queue: deque = deque(maxlen=24)
+prefetch_queue: deque = deque(maxlen=60)
 prefetch_event = threading.Event()
 live_requests_in_flight = 0
 live_count_lock = threading.Lock()
@@ -767,7 +767,7 @@ def prefetch_worker_loop() -> None:
 
             batch: list[dict] = []
             with state_lock:
-                while prefetch_queue and len(batch) < 7:
+                while prefetch_queue and len(batch) < 15:
                     batch.append(prefetch_queue.popleft())
             if not batch:
                 break
@@ -889,7 +889,7 @@ def prefetch_upcoming():
         return jsonify({"ok": True, "queued": 0})
     queued = 0
     with state_lock:
-        for it in items[:8]:
+        for it in items[:18]:
             if isinstance(it, dict) and it.get("raw_text"):
                 prefetch_queue.append(it)
                 queued += 1
