@@ -1,0 +1,25 @@
+{
+  "settings": {
+    "tts_engine": "silero",
+    "tts_backend_url": "http://127.0.0.1:5050/v1/audio/speech",
+    "tts_api_key": "local-tts-key",
+    "strip_speaker_name": true,
+    "mute_narrator": false,
+    "global_speed_mult": 1.0,
+    "tts_volume": 1.8,
+    "duck_bgm": true,
+    "auto_translate": true,
+    "speaker_timeout_sec": 300,
+    "auto_hook_games": true
+  },
+  "game_aliases": {},
+  "characters": {
+    "__NARRATOR__": {
+      "display_name": "Рассказчик / Системный текст",
+      "voice": "silero:eugene",
+      "speed": 1.05,
+      "pitch": "-4Hz",
+      "muted": false
+    }
+  }
+}

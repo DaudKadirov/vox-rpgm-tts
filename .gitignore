@@ -1,0 +1,23 @@
+# Python environments & cache
+.venv/
+__pycache__/
+*.py[cod]
+*.tmp
+*.log
+build_tmp/
+build/
+dist/
+*.spec
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+
+# Downloaded models & built binaries
+models/*.pt
+VOX Studio.exe
+
+# User-specific runtime config
+voices.json
+openai-edge-tts/.env
+ui.html

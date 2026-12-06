@@ -1,0 +1,1276 @@
+import base64
+import ctypes
+import ctypes.wintypes as wt
+import json
+import os
+import re
+import socket
+import threading
+import time
+from collections import Counter, OrderedDict, deque
+from pathlib import Path
+
+import requests
+from requests.adapters import HTTPAdapter
+import urllib3.util.connection as urllib3_cn
+from flask import Flask, Response, jsonify, request, send_file, send_from_directory
+from flask_cors import CORS
+
+# Force IPv4 for outbound HTTP (prevents random IPv6 stall on Google Translate)
+urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+
+from install_plugin import PLUGIN_NAME, find_js_dir, install as install_game_plugin, uninstall as uninstall_game_plugin
+from silero_engine import SILERO_VOICES, silero_engine
+
+BASE_DIR = Path(__file__).resolve().parent
+VOICES_FILE = BASE_DIR / "voices.json"
+UI_FILE = BASE_DIR / "ui.html"
+FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
+ROUTER_PORT = int(os.getenv("ROUTER_PORT", "5055"))
+
+# Minimal valid ~26ms silent MP3 frame so muted/empty lines never error in LunaTranslator
+SILENT_MP3 = base64.b64decode(
+    "//uQxAAAAAAAAAAAAAAAAAAAAAAAWGluZwAAAA8AAAACAAACcQCA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAA//uQxB8AAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV"
+    "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV"
+)
+
+AVAILABLE_VOICES = [
+    *[{"id": v["id"], "label": v["label"], "gender": v["gender"], "engine": "silero"} for v in SILERO_VOICES],
+    {"id": "ru-RU-SvetlanaNeural", "label": "Светлана (Edge RU, женский)", "gender": "F", "engine": "edge"},
+    {"id": "ru-RU-DmitryNeural", "label": "Дмитрий (Edge RU, мужской)", "gender": "M", "engine": "edge"},
+    {"id": "en-US-AvaMultilingualNeural", "label": "Ava Multilingual (Edge, ж)", "gender": "F", "engine": "edge"},
+    {"id": "en-US-EmmaMultilingualNeural", "label": "Emma Multilingual (Edge, ж)", "gender": "F", "engine": "edge"},
+    {"id": "de-DE-SeraphinaMultilingualNeural", "label": "Seraphina Multilingual (Edge, ж)", "gender": "F", "engine": "edge"},
+    {"id": "fr-FR-VivienneMultilingualNeural", "label": "Vivienne Multilingual (Edge, ж)", "gender": "F", "engine": "edge"},
+    {"id": "en-US-AndrewMultilingualNeural", "label": "Andrew Multilingual (Edge, м)", "gender": "M", "engine": "edge"},
+    {"id": "en-US-BrianMultilingualNeural", "label": "Brian Multilingual (Edge, м)", "gender": "M", "engine": "edge"},
+    {"id": "de-DE-FlorianMultilingualNeural", "label": "Florian Multilingual (Edge, м)", "gender": "M", "engine": "edge"},
+    {"id": "fr-FR-RemyMultilingualNeural", "label": "Remy Multilingual (Edge, м)", "gender": "M", "engine": "edge"},
+]
+
+SILERO_FEMALE_POOL = [
+    {"voice": "silero:baya", "speed": 1.02, "pitch": "+8Hz"},
+    {"voice": "silero:kseniya", "speed": 1.00, "pitch": "+0Hz"},
+    {"voice": "silero:xenia", "speed": 0.98, "pitch": "-6Hz"},
+    {"voice": "silero:baya", "speed": 1.05, "pitch": "+14Hz"},
+    {"voice": "silero:kseniya", "speed": 0.96, "pitch": "-8Hz"},
+]
+
+SILERO_MALE_POOL = [
+    {"voice": "silero:aidar", "speed": 1.02, "pitch": "+6Hz"},
+    {"voice": "silero:eugene", "speed": 1.00, "pitch": "+0Hz"},
+    {"voice": "silero:eugene", "speed": 0.96, "pitch": "-12Hz"},
+    {"voice": "silero:aidar", "speed": 1.04, "pitch": "+12Hz"},
+    {"voice": "silero:eugene", "speed": 1.02, "pitch": "-6Hz"},
+]
+
+# Native Russian Edge voices with varied pitch first, then multilingual for extra variety
+FEMALE_PRESET_POOL = [
+    {"voice": "ru-RU-SvetlanaNeural", "speed": 1.04, "pitch": "+10Hz"},
+    {"voice": "ru-RU-SvetlanaNeural", "speed": 1.00, "pitch": "+2Hz"},
+    {"voice": "ru-RU-SvetlanaNeural", "speed": 0.98, "pitch": "-7Hz"},
+    {"voice": "ru-RU-SvetlanaNeural", "speed": 1.07, "pitch": "+16Hz"},
+    {"voice": "ru-RU-SvetlanaNeural", "speed": 0.96, "pitch": "-13Hz"},
+    {"voice": "en-US-AvaMultilingualNeural", "speed": 1.00, "pitch": "+0Hz"},
+    {"voice": "en-US-EmmaMultilingualNeural", "speed": 1.02, "pitch": "+0Hz"},
+]
+
+MALE_PRESET_POOL = [
+    {"voice": "ru-RU-DmitryNeural", "speed": 1.03, "pitch": "+8Hz"},
+    {"voice": "ru-RU-DmitryNeural", "speed": 1.00, "pitch": "+0Hz"},
+    {"voice": "ru-RU-DmitryNeural", "speed": 0.97, "pitch": "-9Hz"},
+    {"voice": "ru-RU-DmitryNeural", "speed": 0.95, "pitch": "-16Hz"},
+    {"voice": "ru-RU-DmitryNeural", "speed": 1.06, "pitch": "+14Hz"},
+    {"voice": "en-US-AndrewMultilingualNeural", "speed": 1.00, "pitch": "+0Hz"},
+    {"voice": "en-US-BrianMultilingualNeural", "speed": 1.00, "pitch": "+0Hz"},
+]
+
+FEMALE_NAME_HINTS = (
+    "女", "娘", "母", "姉", "妹", "婆", "おばあ", "おば", "少女", "女性", "彼女",
+    "メイド", "シスター", "王女", "姫", "魔女", "巫女", "ちゃん", "夫人", "奥さん",
+    "聖女", "修道女", "女騎士", "エルフ", "ヒロイン", "お姉", "ママ",
+    "girl", "woman", "female", "heroine", "maid", "witch", "queen", "princess",
+    "sister", "saint", "lady", "mom", "mother",
+    "девуш", "женщ", "мама", "сестр", "бабуш", "принцесс", "горнич", "ведьм", "леди", "святая", "монахин",
+)
+
+MALE_NAME_HINTS = (
+    "男", "父", "兄", "弟", "爺", "おじ", "主人", "店主", "村長", "商人", "兵",
+    "騎士", "王", "魔王", "大男", "親父", "少年", "くん", "ハンター", "忍び", "ゴブリン", "オーク",
+    "boy", "man", "male", "king", "oldman", "guard", "knight", "dad", "father", "goblin", "orc", "bandit",
+    "муж", "парен", "отец", "брат", "старик", "хозяин", "торгов", "страж", "рыцар", "гоблин", "орк", "бандит",
+)
+
+RU_MALE_A_EXCEPTIONS = {
+    "мужчина", "юноша", "папа", "дядя", "дедушка", "мальчишка", "староста", "воевода",
+    "саша", "ваня", "петя", "коля", "миша", "дима", "никита", "илья", "лука", "фома",
+}
+
+JP_FEMALE_SPEECH = (
+    "あたし", "あたい", "わよ", "わね", "かしら", "なのよ", "だわ", "きゃっ", "いやっ",
+    "えへへ", "うふふ", "ちょうだい", "なの…", "なの！", "のよ！", "のよ。", "ですわ", "ますわ",
+)
+
+JP_MALE_SPEECH = (
+    "俺", "オレ", "おれ", "僕", "ボク", "ワシ", "わし", "だぜ", "だぞ", "だろ",
+    "てめえ", "貴様", "くそっ", "じゃねえ", "なんだよ", "おい、", "おう、", "すまねえ",
+)
+
+app = Flask(__name__)
+CORS(app)
+
+state_lock = threading.RLock()
+audio_cache: OrderedDict[tuple, tuple[bytes, str]] = OrderedDict()
+CACHE_MAX = 300
+
+prefetch_queue: deque = deque(maxlen=24)
+prefetch_event = threading.Event()
+live_requests_in_flight = 0
+live_count_lock = threading.Lock()
+
+current_speaker_state = {
+    "game_title": "",
+    "speaker": "__NARRATOR__",
+    "actor_id": None,
+    "sprite": "",
+    "face": "",
+    "source": "init",
+    "is_thought": False,
+    "raw_text": "",
+    "updated_at": 0.0,
+}
+
+history_log: deque = deque(maxlen=50)
+auto_hooked_games: list[dict] = []
+seen_game_dirs: set[str] = set()
+# Shared persistent HTTP connection pool (keeps TLS connection to Google Translate hot: ~0.14s instead of ~1.2s!)
+google_session = requests.Session()
+google_session.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=8))
+
+local_session = requests.Session()
+local_session.trust_env = False  # Never route 127.0.0.1 through system VPN/proxy
+local_session.mount("http://", HTTPAdapter(pool_connections=4, pool_maxsize=8))
+
+
+def get_local_session() -> requests.Session:
+    return local_session
+
+
+def load_config() -> dict:
+    if not VOICES_FILE.exists():
+        example_file = BASE_DIR / "voices.example.json"
+        if example_file.exists():
+            data = json.loads(example_file.read_text(encoding="utf-8"))
+            save_config(data)
+            return data
+        return {
+            "settings": {
+                "tts_engine": "silero",
+                "tts_backend_url": "http://127.0.0.1:5050/v1/audio/speech",
+                "tts_api_key": "local-tts-key",
+                "strip_speaker_name": True,
+                "mute_narrator": False,
+                "global_speed_mult": 1.0,
+                "tts_volume": 1.8,
+                "duck_bgm": True,
+                "auto_translate": True,
+                "speaker_timeout_sec": 300,
+                "auto_hook_games": True,
+            },
+            "game_aliases": {},
+            "characters": {
+                "__NARRATOR__": {
+                    "display_name": "Рассказчик / Системный текст",
+                    "voice": "silero:eugene",
+                    "speed": 1.05,
+                    "pitch": "-4Hz",
+                    "muted": False,
+                }
+            },
+        }
+    with VOICES_FILE.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_config(cfg: dict) -> None:
+    tmp = VOICES_FILE.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    tmp.replace(VOICES_FILE)
+
+
+config = load_config()
+
+
+def infer_gender(name: str, face: str = "", sprite: str = "", raw_text: str = "") -> tuple[str, bool]:
+    """Returns (gender 'F'|'M', confident: bool)."""
+    combined = f"{name} {face} {sprite}".lower()
+    if any(h in combined for h in FEMALE_NAME_HINTS):
+        return "F", True
+    if any(h in combined for h in MALE_NAME_HINTS):
+        return "M", True
+
+    # Japanese speech-style clues from original game line
+    if raw_text:
+        f_score = sum(1 for m in JP_FEMALE_SPEECH if m in raw_text)
+        m_score = sum(1 for m in JP_MALE_SPEECH if m in raw_text)
+        if f_score > m_score:
+            return "F", True
+        if m_score > f_score:
+            return "M", True
+
+    # Russian name ending heuristic
+    first_word = re.sub(r"[^a-zа-яё\-]", "", name.lower().split()[0]) if name.strip() else ""
+    if first_word and re.search(r"[а-яё]", first_word):
+        if first_word in RU_MALE_A_EXCEPTIONS:
+            return "M", True
+        if re.search(r"[ая]$", first_word) and len(first_word) >= 3:
+            return "F", True
+        return "M", False
+
+    # Katakana common female name endings (very rough fallback, non-confident so speech can refine it)
+    if re.search(r"(ナ|ラ|リ|ル|ミ|コ|カ|サ|ア|ネ|エ|ィア|リア|リー|ナ)$", name.strip()):
+        return "F", False
+
+    return "M", False
+
+
+def pick_least_used_preset(gender: str) -> dict:
+    engine = config.get("settings", {}).get("tts_engine", "silero")
+    if engine == "silero":
+        pool = SILERO_FEMALE_POOL if gender == "F" else SILERO_MALE_POOL
+    else:
+        pool = FEMALE_PRESET_POOL if gender == "F" else MALE_PRESET_POOL
+    usage = Counter()
+    for key, ch in config.get("characters", {}).items():
+        if key == "__NARRATOR__":
+            continue
+        sig = (ch.get("voice"), ch.get("pitch"))
+        usage[sig] += 1
+    best = min(pool, key=lambda p: usage[(p["voice"], p["pitch"])])
+    return best
+
+
+def resolve_canonical_speaker(cfg: dict, game_title: str, speaker: str, actor_id, sprite: str) -> str:
+    chars = cfg.get("characters", {})
+    if speaker and speaker in chars:
+        return speaker
+
+    # Check game-specific aliases (only for matching game)
+    game_aliases = cfg.get("game_aliases", {})
+    matched_alias_cfg = None
+    if game_title:
+        for gname, gcfg in game_aliases.items():
+            if gname == game_title or gname in game_title or game_title in gname:
+                matched_alias_cfg = gcfg
+                break
+    # Backwards-compat if top-level actor_aliases exist
+    if matched_alias_cfg is None and not game_title and cfg.get("actor_aliases"):
+        matched_alias_cfg = cfg
+
+    if matched_alias_cfg:
+        if actor_id is not None:
+            alias = matched_alias_cfg.get("actor_aliases", {}).get(str(actor_id))
+            if alias:
+                return alias
+        if sprite:
+            prefixes = sorted(matched_alias_cfg.get("sprite_prefix_aliases", {}).items(), key=lambda kv: -len(kv[0]))
+            for pref, target in prefixes:
+                if sprite.startswith(pref):
+                    return target
+
+    return speaker or "__NARRATOR__"
+
+
+def ensure_character_profile(speaker_key: str, face: str = "", sprite: str = "", raw_text: str = "") -> dict:
+    with state_lock:
+        chars = config.setdefault("characters", {})
+        existing = chars.get(speaker_key)
+        if existing:
+            # If auto-added with low confidence, allow Japanese speech cues to auto-correct gender once
+            if existing.get("auto_added") and not existing.get("gender_confident") and raw_text:
+                gender, confident = infer_gender(speaker_key, face, sprite, raw_text)
+                if confident:
+                    cur_is_female = "Svetlana" in existing.get("voice", "") or "Ava" in existing.get("voice", "") or "Emma" in existing.get("voice", "")
+                    if (gender == "F") != cur_is_female:
+                        preset = pick_least_used_preset(gender)
+                        existing["voice"] = preset["voice"]
+                        existing["speed"] = preset["speed"]
+                        existing["pitch"] = preset["pitch"]
+                    existing["gender_confident"] = True
+                    save_config(config)
+            return existing
+
+        gender, confident = infer_gender(speaker_key, face, sprite, raw_text)
+        preset = pick_least_used_preset(gender)
+        profile = {
+            "display_name": speaker_key if speaker_key != "__NARRATOR__" else "Рассказчик",
+            "voice": preset["voice"],
+            "speed": preset["speed"],
+            "pitch": preset["pitch"],
+            "muted": False,
+            "auto_added": True,
+            "gender_confident": confident,
+        }
+        chars[speaker_key] = profile
+        save_config(config)
+        return profile
+
+
+def extract_speaker_from_translated_text(raw: str) -> str | None:
+    """Zero-plugin fallback: extract speaker name directly from LunaTranslator text if game hook hasn't fired."""
+    if not raw:
+        return None
+    text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    if len(lines) >= 2:
+        first, second = lines[0], lines[1]
+        if (
+            1 <= len(first) <= 28
+            and not re.search(r"[.!?。！？«»「」『』]", first)
+            and re.match(r"^[«\"'「『（(—\-]", second)
+        ):
+            return first
+    m = re.match(r"^【([^】]{1,26})】\s*.+", text)
+    if m:
+        return m.group(1).strip()
+    m2 = re.match(r"^([^:：«\"「『（(.!?。！？]{1,24})\s*[:：]\s*[«\"'「『（(]?(.+)", text)
+    if m2 and len(m2.group(1).split()) <= 3:
+        return m2.group(1).strip()
+    return None
+
+
+def clean_tts_text(raw: str, has_known_speaker: bool, strip_speaker: bool) -> str:
+    if not raw:
+        return ""
+    text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+    # Remove any leftover RPG Maker control codes
+    text = re.sub(r"\\[A-Za-z]+\[[^\]]*\]", "", text)
+    text = re.sub(r"\\[A-Za-z]+<[^>]*>", "", text)
+    text = re.sub(r"\\[A-Za-z{}|!^$.<>]", "", text)
+
+    if strip_speaker:
+        lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+        if len(lines) >= 2:
+            first, rest_first = lines[0], lines[1]
+            first_looks_like_name = (
+                len(first) <= 34
+                and not re.search(r"[.!?。！？«»「」『』]", first)
+                and (
+                    has_known_speaker
+                    or re.match(r"^[«\"'「『（(—\-]", rest_first)
+                )
+            )
+            if first_looks_like_name and re.match(r"^[«\"'「『（(—\-]", rest_first):
+                text = " ".join(lines[1:])
+            elif has_known_speaker and first_looks_like_name and len(first.split()) <= 3:
+                text = " ".join(lines[1:])
+            else:
+                text = " ".join(lines)
+        else:
+            text = " ".join(lines)
+
+        m = re.match(r"^【[^】]{1,28}】\s*(.+)$", text)
+        if m:
+            text = m.group(1)
+        else:
+            m2 = re.match(r"^([^:：«\"「『（(.!?。！？]{1,28})\s*[:：]\s*(.+)$", text)
+            if m2 and (has_known_speaker or len(m2.group(1).split()) <= 3):
+                text = m2.group(2)
+            elif has_known_speaker:
+                m3 = re.match(r"^([^«\"「『（(.!?。！？]{1,28})\s+([«\"「『（(].+)$", text)
+                if m3 and len(m3.group(1).split()) <= 3:
+                    text = m3.group(2)
+    else:
+        text = " ".join(ln.strip() for ln in text.split("\n") if ln.strip())
+
+    # Strip Japanese/Russian outer speech quotes so TTS reads naturally
+    text = re.sub(r"^[「『«\"(（]+", "", text).strip()
+    text = re.sub(r"[」』»\")）]+$", "", text).strip()
+
+    text = re.sub(r"[…・]{2,}", "...", text)
+    text = re.sub(r"！+", "!", text)
+    text = re.sub(r"？+", "?", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+
+    if not re.search(r"[A-Za-zА-Яа-яЁё0-9\u3040-\u30ff\u4e00-\u9fff]", text):
+        return ""
+    return text
+
+
+def _parse_pitch_hz(pitch: str) -> int:
+    m = re.search(r"-?\d+", str(pitch or "0"))
+    return int(m.group(0)) if m else 0
+
+
+def _map_to_edge_voice(voice: str) -> str:
+    if not voice.startswith("silero:"):
+        return voice
+    sp = voice.split(":", 1)[1].lower()
+    if sp in ("baya", "kseniya", "xenia"):
+        return "ru-RU-SvetlanaNeural"
+    return "ru-RU-DmitryNeural"
+
+
+def synthesize_audio(text: str, voice: str, speed: float, pitch: str, response_format: str = "mp3") -> tuple[bytes, str]:
+    with state_lock:
+        settings = dict(config.get("settings", {}))
+    engine = settings.get("tts_engine", "silero")
+    tts_volume = max(0.0, min(3.0, float(settings.get("tts_volume", 1.8))))
+    use_silero = (engine == "silero" and silero_engine.is_available) or (voice.startswith("silero:") and silero_engine.is_available)
+    if engine == "edge":
+        use_silero = False
+
+    vol_key = round(tts_volume, 2) if use_silero else 1.0
+    cache_key = (engine, text, voice, round(speed, 2), pitch, response_format, vol_key)
+    with state_lock:
+        if cache_key in audio_cache:
+            audio_cache.move_to_end(cache_key)
+            return audio_cache[cache_key]
+
+    if use_silero:
+        wav_bytes = silero_engine.synthesize(
+            text=text,
+            voice=voice,
+            speed=max(0.6, min(1.8, float(speed))),
+            pitch_hz=_parse_pitch_hz(pitch),
+            gain=tts_volume,
+        )
+        result = (wav_bytes, "audio/wav")
+    else:
+        backend_url = settings.get("tts_backend_url", "http://127.0.0.1:5050/v1/audio/speech")
+        api_key = settings.get("tts_api_key", "local-tts-key")
+        payload = {
+            "model": "tts-1",
+            "input": text,
+            "voice": _map_to_edge_voice(voice),
+            "response_format": response_format,
+            "speed": max(0.5, min(2.0, float(speed))),
+            "pitch": pitch or "+0Hz",
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "Connection": "close",
+        }
+        last_err = None
+        for attempt in range(2):
+            try:
+                resp = get_local_session().post(backend_url, json=payload, headers=headers, timeout=(2.0, 15.0))
+                resp.raise_for_status()
+                audio_bytes = resp.content
+                break
+            except Exception as e:
+                last_err = e
+                if attempt == 0:
+                    time.sleep(0.25)
+        else:
+            raise last_err
+        mime = "audio/mpeg" if response_format == "mp3" else f"audio/{response_format}"
+        result = (audio_bytes, mime)
+
+    if result[0]:
+        with state_lock:
+            audio_cache[cache_key] = result
+            while len(audio_cache) > CACHE_MAX:
+                audio_cache.popitem(last=False)
+    return result
+
+
+# -------------------- Background Auto-Watcher for ANY RPG Maker MV/MZ Game --------------------
+
+def list_running_exe_paths() -> list[Path]:
+    """Fast, silent Windows process path enumeration via Win32 ctypes (no shell/console flicker)."""
+    if os.name != "nt":
+        return []
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD),
+            ("cntUsage", wt.DWORD),
+            ("th32ProcessID", wt.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wt.DWORD),
+            ("cntThreads", wt.DWORD),
+            ("th32ParentProcessID", wt.DWORD),
+            ("pcPriClassBase", wt.LONG),
+            ("dwFlags", wt.DWORD),
+            ("szExeFile", wt.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == wt.HANDLE(-1).value:
+        return []
+
+    paths: list[Path] = []
+    seen_dirs_this_pass: set[str] = set()
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if kernel32.Process32FirstW(snap, ctypes.byref(pe)):
+            while True:
+                pid = pe.th32ProcessID
+                exe_name = pe.szExeFile.lower()
+                # Fast pre-filter: skip obvious Windows system processes
+                if pid > 4 and exe_name not in ("svchost.exe", "csrss.exe", "services.exe", "lsass.exe", "explorer.exe", "chrome.exe", "msedge.exe", "firefox.exe", "python.exe"):
+                    hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                    if hproc:
+                        try:
+                            buf = ctypes.create_unicode_buffer(1024)
+                            size = wt.DWORD(len(buf))
+                            if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                                p = Path(buf.value)
+                                parent_str = str(p.parent)
+                                if parent_str not in seen_dirs_this_pass:
+                                    seen_dirs_this_pass.add(parent_str)
+                                    paths.append(p)
+                        finally:
+                            kernel32.CloseHandle(hproc)
+                if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+    finally:
+        kernel32.CloseHandle(snap)
+    return paths
+
+
+def check_and_autohook_running_games() -> None:
+    with state_lock:
+        enabled = bool(config.get("settings", {}).get("auto_hook_games", True))
+    if not enabled:
+        return
+
+    for exe_path in list_running_exe_paths():
+        game_dir = exe_path.parent
+        key = str(game_dir).lower()
+        if key in seen_game_dirs:
+            continue
+        # Check if this directory is an RPG Maker MV/MZ game
+        try:
+            js_dir = find_js_dir(game_dir)
+        except FileNotFoundError:
+            seen_game_dirs.add(key)
+            continue
+
+        seen_game_dirs.add(key)
+        plugins_js = js_dir / "plugins.js"
+        plugin_file = js_dir / "plugins" / f"{PLUGIN_NAME}.js"
+        try:
+            already = plugin_file.exists() and PLUGIN_NAME in plugins_js.read_text(encoding="utf-8", errors="ignore")
+            if not already:
+                install_game_plugin(game_dir)
+                info = {
+                    "game_dir": str(game_dir),
+                    "time": time.strftime("%H:%M:%S"),
+                    "status": "newly_hooked",
+                }
+                with state_lock:
+                    auto_hooked_games.insert(0, info)
+                print(f"[AUTO-HOOK] Installed {PLUGIN_NAME} into newly detected RPGM game: {game_dir}")
+        except Exception as e:
+            print(f"[AUTO-HOOK] Skipped {game_dir}: {e}")
+
+
+def watcher_loop() -> None:
+    while True:
+        try:
+            check_and_autohook_running_games()
+        except Exception:
+            pass
+        time.sleep(3.0)
+
+
+translation_cache: OrderedDict[str, str] = OrderedDict()
+TRANS_CACHE_MAX = 600
+
+
+def needs_russian_translation(text: str) -> bool:
+    """Return True if text has Japanese/Chinese or mostly Latin characters and lacks Cyrillic."""
+    if not text:
+        return False
+    cyr = len(re.findall(r"[А-Яа-яЁё]", text))
+    jp = len(re.findall(r"[\u3040-\u30ff\u4e00-\u9fff]", text))
+    lat = len(re.findall(r"[A-Za-z]", text))
+    if jp > 0:
+        return True
+    if cyr == 0 and lat >= 3:
+        return True
+    return False
+
+
+def translate_to_russian(text: str) -> str:
+    if not text or not needs_russian_translation(text):
+        return text
+    with state_lock:
+        if text in translation_cache:
+            translation_cache.move_to_end(text)
+            return translation_cache[text]
+    src_lang = "ja" if re.search(r"[\u3040-\u30ff]", text) else "auto"
+    try:
+        resp = google_session.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={"client": "gtx", "sl": src_lang, "tl": "ru", "dt": "t", "q": text},
+            timeout=(2.0, 3.5),
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        translated = "".join(part[0] for part in (data[0] or []) if part and part[0]).strip()
+        if translated:
+            with state_lock:
+                translation_cache[text] = translated
+                while len(translation_cache) > TRANS_CACHE_MAX:
+                    translation_cache.popitem(last=False)
+            return translated
+    except Exception as e:
+        app.logger.warning(f"Auto-translate failed, using original: {e}")
+    return text
+
+
+def translate_batch_to_russian(texts: list[str]) -> None:
+    """Translate multiple upcoming dialogue lines in ONE fast HTTP request and populate translation_cache."""
+    pending = []
+    seen = set()
+    with state_lock:
+        for t in texts:
+            if t and t not in seen and t not in translation_cache and needs_russian_translation(t):
+                seen.add(t)
+                pending.append(t)
+    if not pending:
+        return
+    if len(pending) == 1:
+        translate_to_russian(pending[0])
+        return
+
+    sep = "\n§§§\n"
+    joined = sep.join(pending)
+    src_lang = "ja" if re.search(r"[\u3040-\u30ff]", joined) else "auto"
+    try:
+        resp = google_session.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={"client": "gtx", "sl": src_lang, "tl": "ru", "dt": "t", "q": joined},
+            timeout=(2.0, 4.0),
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        full_ru = "".join(part[0] for part in (data[0] or []) if part and part[0])
+        parts = [p.strip() for p in re.split(r"\s*§§§\s*", full_ru)]
+        if len(parts) == len(pending):
+            with state_lock:
+                for src, dst in zip(pending, parts):
+                    if dst:
+                        translation_cache[src] = dst
+                while len(translation_cache) > TRANS_CACHE_MAX:
+                    translation_cache.popitem(last=False)
+            return
+    except Exception:
+        pass
+
+    # Safe per-item fallback if separator count didn't match
+    for t in pending:
+        translate_to_russian(t)
+
+
+def prefetch_worker_loop() -> None:
+    """Low-priority background worker that pre-translates & pre-synthesizes upcoming game dialogue lines."""
+    while True:
+        prefetch_event.wait(timeout=1.0)
+        prefetch_event.clear()
+
+        while True:
+            # Always yield to live /speak requests first
+            while live_requests_in_flight > 0:
+                time.sleep(0.05)
+
+            batch: list[dict] = []
+            with state_lock:
+                while prefetch_queue and len(batch) < 7:
+                    batch.append(prefetch_queue.popleft())
+            if not batch:
+                break
+
+            with state_lock:
+                settings = dict(config.get("settings", {}))
+            do_translate = bool(settings.get("auto_translate", True))
+            strip_name = bool(settings.get("strip_speaker_name", True))
+            mute_narrator = bool(settings.get("mute_narrator", False))
+            global_mult = float(settings.get("global_speed_mult", 1.0) or 1.0)
+
+            prepared = []
+            to_translate = []
+            for item in batch:
+                game_title = (item.get("game_title") or "").strip()
+                raw_speaker = (item.get("speaker") or "__NARRATOR__").strip()
+                actor_id = item.get("actor_id")
+                sprite = (item.get("sprite") or "").strip()
+                face = (item.get("face") or "").strip()
+                source = (item.get("source") or "game").strip()
+                raw_text = item.get("raw_text") or ""
+
+                with state_lock:
+                    canonical = resolve_canonical_speaker(config, game_title, raw_speaker, actor_id, sprite)
+                    profile = dict(ensure_character_profile(canonical, face=face, sprite=sprite, raw_text=raw_text))
+
+                is_muted = bool(profile.get("muted", False)) or (canonical == "__NARRATOR__" and mute_narrator)
+                if is_muted:
+                    continue
+
+                dialogue = extract_clean_game_dialogue(raw_text, source)
+                has_known_speaker = canonical != "__NARRATOR__"
+                cleaned_src = clean_tts_text(dialogue, has_known_speaker, strip_name)
+                if not cleaned_src:
+                    continue
+
+                if do_translate:
+                    to_translate.append(cleaned_src)
+                prepared.append((cleaned_src, has_known_speaker, profile))
+
+            if not prepared:
+                continue
+
+            # 1. Batch-translate all 6 upcoming lines in a single ~0.15s HTTP call
+            if do_translate and to_translate:
+                translate_batch_to_russian(to_translate)
+
+            # 2. Pre-synthesize each line into audio_cache while yielding to any live /speak
+            for cleaned_src, has_known_speaker, profile in prepared:
+                while live_requests_in_flight > 0:
+                    time.sleep(0.05)
+                try:
+                    spoken_ru = translate_to_russian(cleaned_src) if do_translate else cleaned_src
+                    spoken_ru = clean_tts_text(spoken_ru, has_known_speaker, False)
+                    if not spoken_ru:
+                        continue
+                    final_speed = max(0.5, min(2.0, float(profile.get("speed", 1.0)) * global_mult))
+                    final_voice = profile.get("voice", "silero:baya")
+                    final_pitch = profile.get("pitch", "+0Hz")
+                    synthesize_audio(spoken_ru, final_voice, final_speed, final_pitch, "mp3")
+                except Exception:
+                    pass
+
+
+def extract_clean_game_dialogue(raw_text: str, source: str) -> str:
+    """Prepare clean game dialogue text (strip speaker header line and RPG Maker control codes)."""
+    if not raw_text:
+        return ""
+    lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if source == "first_line" and len(lines) >= 2:
+        lines = lines[1:]
+    joined = "".join(ln.strip() for ln in lines if ln.strip())
+    cleaned = re.sub(r"\\[A-Za-z]+\[[^\]]*\]", "", joined)
+    cleaned = re.sub(r"\\[A-Za-z]+<[^>]*>", "", cleaned)
+    cleaned = re.sub(r"\\[A-Za-z{}|!^$.<>]", "", cleaned)
+    cleaned = cleaned.replace("\u3000", " ").strip()
+    return cleaned
+
+
+# -------------------- Game Hook Endpoints --------------------
+
+@app.route("/speaker", methods=["POST"])
+def receive_speaker():
+    data = request.get_json(silent=True) or {}
+    game_title = (data.get("game_title") or "").strip()
+    raw_speaker = (data.get("speaker") or "__NARRATOR__").strip()
+    actor_id = data.get("actor_id")
+    sprite = (data.get("sprite") or "").strip()
+    face = (data.get("face") or "").strip()
+    source = (data.get("source") or "game").strip()
+    is_thought = bool(data.get("is_thought", False))
+    raw_text = data.get("raw_text") or ""
+
+    with state_lock:
+        canonical = resolve_canonical_speaker(config, game_title, raw_speaker, actor_id, sprite)
+        profile = ensure_character_profile(canonical, face=face, sprite=sprite, raw_text=raw_text)
+        current_speaker_state.update({
+            "game_title": game_title,
+            "speaker": canonical,
+            "raw_speaker": raw_speaker,
+            "actor_id": actor_id,
+            "sprite": sprite,
+            "face": face,
+            "source": source,
+            "is_thought": is_thought,
+            "raw_text": raw_text,
+            "updated_at": time.time(),
+        })
+
+    return jsonify({"ok": True, "speaker": canonical, "profile": profile})
+
+
+@app.route("/prefetch", methods=["POST"])
+def prefetch_upcoming():
+    """Accept upcoming 5-7 dialogue boxes peeked from Game_Interpreter._list and pre-warm cache in background."""
+    data = request.get_json(silent=True) or {}
+    items = data.get("items") or []
+    if not isinstance(items, list) or not items:
+        return jsonify({"ok": True, "queued": 0})
+    queued = 0
+    with state_lock:
+        for it in items[:8]:
+            if isinstance(it, dict) and it.get("raw_text"):
+                prefetch_queue.append(it)
+                queued += 1
+    if queued:
+        prefetch_event.set()
+    return jsonify({"ok": True, "queued": queued})
+
+
+@app.route("/speak", methods=["POST"])
+def direct_game_speak():
+    """All-in-one endpoint called directly by RPGM_TTS_SpeakerHook.js:
+    detects speaker -> translates to Russian if needed -> synthesizes WAV/MP3 -> returns audio directly to game!"""
+    global live_requests_in_flight
+    with live_count_lock:
+        live_requests_in_flight += 1
+    try:
+        return _handle_direct_game_speak()
+    finally:
+        with live_count_lock:
+            live_requests_in_flight = max(0, live_requests_in_flight - 1)
+
+
+def _handle_direct_game_speak():
+    data = request.get_json(silent=True) or {}
+    game_title = (data.get("game_title") or "").strip()
+    raw_speaker = (data.get("speaker") or "__NARRATOR__").strip()
+    actor_id = data.get("actor_id")
+    sprite = (data.get("sprite") or "").strip()
+    face = (data.get("face") or "").strip()
+    source = (data.get("source") or "game").strip()
+    is_thought = bool(data.get("is_thought", False))
+    raw_text = data.get("raw_text") or ""
+
+    with state_lock:
+        settings = dict(config.get("settings", {}))
+        canonical = resolve_canonical_speaker(config, game_title, raw_speaker, actor_id, sprite)
+        profile = dict(ensure_character_profile(canonical, face=face, sprite=sprite, raw_text=raw_text))
+        current_speaker_state.update({
+            "game_title": game_title,
+            "speaker": canonical,
+            "raw_speaker": raw_speaker,
+            "actor_id": actor_id,
+            "sprite": sprite,
+            "face": face,
+            "source": source,
+            "is_thought": is_thought,
+            "raw_text": raw_text,
+            "updated_at": time.time(),
+        })
+
+    dialogue = extract_clean_game_dialogue(raw_text, source)
+    has_known_speaker = canonical != "__NARRATOR__"
+    cleaned_src = clean_tts_text(dialogue, has_known_speaker, bool(settings.get("strip_speaker_name", True)))
+
+    is_muted = bool(profile.get("muted", False)) or (
+        canonical == "__NARRATOR__" and bool(settings.get("mute_narrator", False))
+    )
+
+    if is_muted or not cleaned_src:
+        with state_lock:
+            history_log.appendleft({
+                "time": time.strftime("%H:%M:%S"),
+                "speaker": canonical,
+                "display_name": profile.get("display_name", canonical),
+                "sprite": sprite,
+                "raw_input": raw_text,
+                "spoken_text": "",
+                "voice": profile.get("voice", ""),
+                "speed": profile.get("speed", 1.0),
+                "pitch": profile.get("pitch", "+0Hz"),
+                "muted": True,
+            })
+        return Response(b"", status=204)
+
+    if bool(settings.get("auto_translate", True)):
+        spoken_ru = translate_to_russian(cleaned_src)
+        spoken_ru = clean_tts_text(spoken_ru, has_known_speaker, False)
+    else:
+        spoken_ru = cleaned_src
+
+    global_mult = float(settings.get("global_speed_mult", 1.0) or 1.0)
+    tts_volume = max(0.0, min(3.0, float(settings.get("tts_volume", 1.8))))
+    duck_bgm = bool(settings.get("duck_bgm", True))
+    engine = settings.get("tts_engine", "silero")
+    final_speed = max(0.5, min(2.0, float(profile.get("speed", 1.0)) * global_mult))
+    final_voice = profile.get("voice", "silero:baya")
+    final_pitch = profile.get("pitch", "+0Hz")
+
+    with state_lock:
+        history_log.appendleft({
+            "time": time.strftime("%H:%M:%S"),
+            "speaker": canonical,
+            "display_name": profile.get("display_name", canonical),
+            "sprite": sprite,
+            "raw_input": cleaned_src,
+            "spoken_text": spoken_ru,
+            "voice": final_voice,
+            "speed": round(final_speed, 2),
+            "pitch": final_pitch,
+            "muted": not spoken_ru,
+        })
+
+    if not spoken_ru:
+        return Response(b"", status=204)
+
+    try:
+        audio_bytes, mime = synthesize_audio(spoken_ru, final_voice, final_speed, final_pitch, "mp3")
+        if not audio_bytes:
+            return Response(b"", status=204)
+        # For Silero, gain is baked into WAV PCM directly; for Edge MP3, game applies GainNode boost
+        game_gain = 1.0 if (engine == "silero" and silero_engine.is_available) else tts_volume
+        return Response(
+            audio_bytes,
+            mimetype=mime,
+            headers={
+                "Content-Length": str(len(audio_bytes)),
+                "Access-Control-Expose-Headers": "X-TTS-Speaker, X-TTS-Volume, X-TTS-Duck",
+                "X-TTS-Speaker": base64.b64encode(profile.get("display_name", canonical).encode("utf-8")).decode("ascii"),
+                "X-TTS-Volume": f"{game_gain:.2f}",
+                "X-TTS-Duck": "0.30" if duck_bgm else "1.00",
+            },
+        )
+    except Exception as e:
+        app.logger.error(f"Direct speak error: {e}")
+        return jsonify({"error": str(e)}), 502
+
+
+# -------------------- OpenAI-Compatible TTS Endpoints (for LunaTranslator) --------------------
+
+@app.route("/v1/audio/speech", methods=["POST"])
+@app.route("/audio/speech", methods=["POST"])
+def openai_speech_proxy():
+    data = request.get_json(silent=True) or {}
+    raw_input = data.get("input", "")
+    response_format = data.get("response_format", "mp3") or "mp3"
+    req_speed = float(data.get("speed", 1.0) or 1.0)
+
+    with state_lock:
+        settings = dict(config.get("settings", {}))
+        timeout_sec = float(settings.get("speaker_timeout_sec", 300))
+        sp_state = dict(current_speaker_state)
+        age = time.time() - sp_state["updated_at"] if sp_state["updated_at"] else 999999
+        hook_active = age <= timeout_sec
+        speaker_key = sp_state["speaker"] if hook_active else "__NARRATOR__"
+
+    # Zero-plugin fallback: if game hook didn't send a recent speaker, parse speaker directly from Luna's text
+    if not hook_active or (speaker_key == "__NARRATOR__" and age > 10):
+        fallback_name = extract_speaker_from_translated_text(raw_input)
+        if fallback_name:
+            speaker_key = fallback_name
+
+    with state_lock:
+        profile = dict(ensure_character_profile(
+            speaker_key,
+            face=sp_state.get("face", "") if hook_active else "",
+            sprite=sp_state.get("sprite", "") if hook_active else "",
+            raw_text=sp_state.get("raw_text", "") if hook_active else "",
+        ))
+
+    has_known_speaker = speaker_key != "__NARRATOR__"
+    cleaned = clean_tts_text(raw_input, has_known_speaker, bool(settings.get("strip_speaker_name", True)))
+
+    is_muted = bool(profile.get("muted", False)) or (
+        speaker_key == "__NARRATOR__" and bool(settings.get("mute_narrator", False))
+    )
+
+    global_mult = float(settings.get("global_speed_mult", 1.0) or 1.0)
+    final_speed = max(0.5, min(2.0, float(profile.get("speed", 1.0)) * req_speed * global_mult))
+    final_voice = profile.get("voice", "ru-RU-SvetlanaNeural")
+    final_pitch = profile.get("pitch", "+0Hz")
+
+    log_entry = {
+        "time": time.strftime("%H:%M:%S"),
+        "speaker": speaker_key,
+        "display_name": profile.get("display_name", speaker_key),
+        "sprite": sp_state.get("sprite", "") if hook_active else "",
+        "raw_input": raw_input,
+        "spoken_text": cleaned,
+        "voice": final_voice,
+        "speed": round(final_speed, 2),
+        "pitch": final_pitch,
+        "muted": is_muted or not cleaned,
+    }
+    with state_lock:
+        history_log.appendleft(log_entry)
+
+    if is_muted or not cleaned:
+        return Response(SILENT_MP3, mimetype="audio/mpeg")
+
+    try:
+        audio_bytes, mime = synthesize_audio(cleaned, final_voice, final_speed, final_pitch, response_format)
+        if not audio_bytes:
+            return Response(SILENT_MP3, mimetype="audio/mpeg")
+        return Response(
+            audio_bytes,
+            mimetype=mime,
+            headers={"Content-Length": str(len(audio_bytes))},
+        )
+    except Exception as e:
+        app.logger.error(f"TTS backend error: {e}")
+        return jsonify({"error": f"TTS backend error: {e}"}), 502
+
+
+@app.route("/v1/models", methods=["GET"])
+@app.route("/models", methods=["GET"])
+def list_models():
+    return jsonify({"object": "list", "data": [{"id": "tts-1", "object": "model"}, {"id": "tts-1-hd", "object": "model"}]})
+
+
+@app.route("/v1/audio/voices", methods=["GET"])
+def list_openai_voices():
+    return jsonify({"voices": [{"id": v["id"], "name": v["label"]} for v in AVAILABLE_VOICES]})
+
+
+# -------------------- Web Dashboard API --------------------
+
+@app.route("/", methods=["GET"])
+def index():
+    dist_index = FRONTEND_DIST / "index.html"
+    if dist_index.exists():
+        return send_file(dist_index)
+    return send_file(UI_FILE)
+
+
+@app.route("/assets/<path:filename>", methods=["GET"])
+def serve_assets(filename):
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.exists():
+        return send_from_directory(assets_dir, filename)
+    return jsonify({"error": "Not found"}), 404
+
+
+def scan_rpgm_games() -> list[dict]:
+    roots = [Path(r"D:\\")]
+    found = []
+    seen = set()
+    for root in roots:
+        if not root.exists():
+            continue
+        for dirpath, dirnames, _ in os.walk(root):
+            p = Path(dirpath)
+            rel = len(p.relative_to(root).parts)
+            is_mz = (p / "js" / "plugins.js").exists()
+            is_mv = (p / "www" / "js" / "plugins.js").exists()
+            if is_mz or is_mv:
+                key = str(p).lower()
+                if key not in seen:
+                    seen.add(key)
+                    js_dir = (p / "js") if is_mz else (p / "www" / "js")
+                    pjs = js_dir / "plugins.js"
+                    pfile = js_dir / "plugins" / f"{PLUGIN_NAME}.js"
+                    hooked = pfile.exists() and PLUGIN_NAME in pjs.read_text(encoding="utf-8", errors="ignore")
+                    found.append({
+                        "path": str(p),
+                        "name": p.name,
+                        "engine": "MZ" if is_mz else "MV",
+                        "hooked": hooked,
+                        "has_backup": (js_dir / "plugins.js.tts_backup").exists(),
+                    })
+                dirnames[:] = []
+                continue
+            if rel >= 2:
+                dirnames[:] = []
+            else:
+                dirnames[:] = [d for d in dirnames if d not in ("$Recycle.Bin", "System Volume Information", "node_modules", ".git")]
+    # Include any extra games added manually or auto-hooked outside D:\
+    for g in config.get("known_games", []):
+        p = Path(g)
+        key = str(p).lower()
+        if p.exists() and key not in seen:
+            try:
+                js_dir = find_js_dir(p)
+                pjs = js_dir / "plugins.js"
+                pfile = js_dir / "plugins" / f"{PLUGIN_NAME}.js"
+                hooked = pfile.exists() and PLUGIN_NAME in pjs.read_text(encoding="utf-8", errors="ignore")
+                found.append({
+                    "path": str(p),
+                    "name": p.name,
+                    "engine": "MZ" if js_dir.parent == p else "MV",
+                    "hooked": hooked,
+                    "has_backup": (js_dir / "plugins.js.tts_backup").exists(),
+                })
+                seen.add(key)
+            except Exception:
+                pass
+    found.sort(key=lambda x: x["name"].lower())
+    return found
+
+
+@app.route("/api/games", methods=["GET"])
+def api_list_games():
+    return jsonify({"games": scan_rpgm_games()})
+
+
+@app.route("/api/games/hook", methods=["POST"])
+def api_hook_game():
+    data = request.get_json(silent=True) or {}
+    game_path = (data.get("path") or "").strip()
+    action = data.get("action", "install")
+    if not game_path:
+        return jsonify({"error": "Missing path"}), 400
+    p = Path(game_path)
+    try:
+        if action == "uninstall":
+            uninstall_game_plugin(p)
+        else:
+            install_game_plugin(p)
+            with state_lock:
+                kg = config.setdefault("known_games", [])
+                if str(p) not in kg:
+                    kg.append(str(p))
+                    save_config(config)
+        return jsonify({"ok": True, "games": scan_rpgm_games()})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/character/quick_gender", methods=["POST"])
+def api_quick_gender():
+    """1-click gender flip (e.g. algorithm gave a girl a male voice -> instant switch to a distinct female voice)."""
+    data = request.get_json(silent=True) or {}
+    key = (data.get("key") or "").strip()
+    gender = (data.get("gender") or "F").upper()
+    if not key or gender not in ("F", "M"):
+        return jsonify({"error": "Invalid key or gender"}), 400
+    with state_lock:
+        chars = config.setdefault("characters", {})
+        entry = chars.get(key, {"display_name": key, "muted": False})
+        preset = pick_least_used_preset(gender)
+        entry["voice"] = preset["voice"]
+        entry["speed"] = preset["speed"]
+        entry["pitch"] = preset["pitch"]
+        entry["gender_confident"] = True
+        entry.pop("auto_added", None)
+        chars[key] = entry
+        save_config(config)
+    return jsonify({"ok": True, "character": entry})
+
+
+@app.route("/api/state", methods=["GET"])
+def api_state():
+    with state_lock:
+        backend_url = config.get("settings", {}).get("tts_backend_url", "http://127.0.0.1:5050/v1/audio/speech")
+        backend_base = backend_url.rsplit("/v1/", 1)[0]
+        payload = {
+            "current_speaker": dict(current_speaker_state),
+            "settings": dict(config.get("settings", {})),
+            "characters": dict(config.get("characters", {})),
+            "history": list(history_log),
+            "auto_hooked_games": list(auto_hooked_games[:10]),
+            "available_voices": AVAILABLE_VOICES,
+        }
+    edge_ok = False
+    try:
+        r = get_local_session().get(f"{backend_base}/v1/models", timeout=1.2)
+        edge_ok = r.status_code == 200
+    except Exception:
+        edge_ok = False
+    engine = payload["settings"].get("tts_engine", "silero")
+    payload["edge_ok"] = edge_ok
+    payload["silero_status"] = silero_engine.status
+    payload["backend_ok"] = silero_engine.is_available if engine == "silero" else edge_ok
+    return jsonify(payload)
+
+
+@app.route("/api/character", methods=["POST"])
+def api_save_character():
+    data = request.get_json(silent=True) or {}
+    key = (data.get("key") or "").strip()
+    if not key:
+        return jsonify({"error": "Missing key"}), 400
+    with state_lock:
+        chars = config.setdefault("characters", {})
+        entry = chars.get(key, {})
+        entry["display_name"] = (data.get("display_name") or key).strip()
+        entry["voice"] = data.get("voice") or "ru-RU-SvetlanaNeural"
+        entry["speed"] = round(max(0.5, min(2.0, float(data.get("speed", 1.0)))), 2)
+        pitch = str(data.get("pitch", "+0Hz")).strip()
+        if not pitch.endswith("Hz"):
+            try:
+                pitch = f"{int(round(float(pitch))):+d}Hz"
+            except Exception:
+                pitch = "+0Hz"
+        elif not pitch.startswith(("+", "-")):
+            pitch = "+" + pitch
+        entry["pitch"] = pitch
+        entry["muted"] = bool(data.get("muted", False))
+        entry.pop("auto_added", None)
+        entry["gender_confident"] = True
+        chars[key] = entry
+        save_config(config)
+    return jsonify({"ok": True, "character": entry})
+
+
+@app.route("/api/character", methods=["DELETE"])
+def api_delete_character():
+    data = request.get_json(silent=True) or {}
+    key = (data.get("key") or "").strip()
+    if not key or key == "__NARRATOR__":
+        return jsonify({"error": "Cannot delete"}), 400
+    with state_lock:
+        config.get("characters", {}).pop(key, None)
+        save_config(config)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/settings", methods=["POST"])
+def api_save_settings():
+    data = request.get_json(silent=True) or {}
+    with state_lock:
+        st = config.setdefault("settings", {})
+        if "strip_speaker_name" in data:
+            st["strip_speaker_name"] = bool(data["strip_speaker_name"])
+        if "mute_narrator" in data:
+            st["mute_narrator"] = bool(data["mute_narrator"])
+        if "tts_engine" in data and data["tts_engine"] in ("silero", "edge"):
+            st["tts_engine"] = data["tts_engine"]
+            if data["tts_engine"] == "silero":
+                silero_engine.warmup_async()
+        if "auto_hook_games" in data:
+            st["auto_hook_games"] = bool(data["auto_hook_games"])
+        if "auto_translate" in data:
+            st["auto_translate"] = bool(data["auto_translate"])
+        if "tts_volume" in data:
+            st["tts_volume"] = round(max(0.0, min(3.0, float(data["tts_volume"]))), 2)
+        if "duck_bgm" in data:
+            st["duck_bgm"] = bool(data["duck_bgm"])
+        if "global_speed_mult" in data:
+            st["global_speed_mult"] = round(max(0.5, min(2.0, float(data["global_speed_mult"]))), 2)
+        save_config(config)
+    return jsonify({"ok": True, "settings": st})
+
+
+@app.route("/api/test", methods=["POST"])
+def api_test_voice():
+    data = request.get_json(silent=True) or {}
+    voice = data.get("voice", "ru-RU-SvetlanaNeural")
+    speed = float(data.get("speed", 1.0))
+    pitch = data.get("pitch", "+0Hz")
+    text = (data.get("text") or "Привет! Вот так звучит мой голос в игре.").strip()
+    try:
+        audio_bytes, mime = synthesize_audio(text, voice, speed, pitch, "mp3")
+        return Response(audio_bytes, mimetype=mime)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
+
+
+if __name__ == "__main__":
+    if config.get("settings", {}).get("tts_engine", "silero") == "silero":
+        silero_engine.warmup_async()
+    # Start background RPG Maker auto-watcher and upcoming-dialogue prefetcher
+    threading.Thread(target=watcher_loop, daemon=True).start()
+    threading.Thread(target=prefetch_worker_loop, daemon=True).start()
+
+    print("=" * 64)
+    print(f" RPG Maker Universal TTS Router running on http://127.0.0.1:{ROUTER_PORT}")
+    print(f" Web Dashboard:        http://127.0.0.1:{ROUTER_PORT}/")
+    print(f" Direct Game Endpoint: http://127.0.0.1:{ROUTER_PORT}/speak")
+    print(f" LunaTranslator URL:   http://127.0.0.1:{ROUTER_PORT}/v1/audio/speech")
+    print(f" Game Auto-Watcher:    ACTIVE (hooks any RPG Maker MV/MZ game)")
+    print("=" * 64)
+    app.run(host="127.0.0.1", port=ROUTER_PORT, threaded=True, use_reloader=False)
