@@ -92,7 +92,7 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 2200);
   }, []);
 
-  const playBlob = useCallback((blob: Blob, volume = 1.0) => {
+  const playBlob = useCallback((blob: Blob, volume = 1.0, speed = 1.0) => {
     if (!audioRef.current) {
       audioRef.current = new Audio();
     }
@@ -101,6 +101,12 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     audio.src = url;
     audio.volume = Math.max(0, Math.min(1, volume));
+    audio.playbackRate = Math.max(0.5, Math.min(2.0, speed || 1.0));
+    try {
+      audio.preservesPitch = true;
+    } catch {
+      // ignore
+    }
     audio.onended = () => URL.revokeObjectURL(url);
     audio.play().catch(() => {});
   }, []);
@@ -191,7 +197,11 @@ export default function App() {
           res.character.pitch,
           previewText
         );
-        playBlob(blob, settings?.tts_volume ?? 1.0);
+        playBlob(
+          blob,
+          settings?.tts_engine === "edge" ? Math.min(1, settings?.tts_volume ?? 1.0) : 1.0,
+          settings?.tts_engine === "edge" ? 1.0 : res.character.speed * (settings?.global_speed_mult ?? 1.0)
+        );
       }
     } catch {
       notify("Ошибка смены голоса");
@@ -216,7 +226,15 @@ export default function App() {
     setBusyKey(keyTag || "preview");
     try {
       const blob = await testVoice(voice, speed, pitch, text);
-      playBlob(blob, settings?.tts_volume ?? 1.0);
+      if (blob.size < 100) {
+        notify("Нет озвучиваемого текста");
+        return;
+      }
+      playBlob(
+        blob,
+        settings?.tts_engine === "edge" ? Math.min(1, settings?.tts_volume ?? 1.0) : 1.0,
+        settings?.tts_engine === "edge" ? 1.0 : speed * (settings?.global_speed_mult ?? 1.0)
+      );
     } catch {
       notify("Не удалось озвучить — проверь движок");
     } finally {
@@ -936,6 +954,31 @@ export default function App() {
                       onValueCommit={async (v) => {
                         await saveSettings({ global_speed_mult: v });
                         notify(`Общая скорость: x${v.toFixed(2)}`);
+                      }}
+                    />
+
+                    <Slider
+                      label="Предгенерация вперёд (скользящее окно)"
+                      min={0}
+                      max={50}
+                      step={5}
+                      value={settings.prefetch_count ?? 30}
+                      showValue
+                      format={(v) => (v === 0 ? "Выкл" : `${v} реплик`)}
+                      marks={[
+                        { value: 0, label: "Выкл" },
+                        { value: 15, label: "15" },
+                        { value: 30, label: "30" },
+                        { value: 50, label: "50" },
+                      ]}
+                      onValueChange={(v) =>
+                        setState((prev) =>
+                          prev ? { ...prev, settings: { ...prev.settings, prefetch_count: v } } : prev
+                        )
+                      }
+                      onValueCommit={async (v) => {
+                        await saveSettings({ prefetch_count: v });
+                        notify(v === 0 ? "Предгенерация выключена" : `Предгенерация: ${v} реплик вперёд`);
                       }}
                     />
                   </div>

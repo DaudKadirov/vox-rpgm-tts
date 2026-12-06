@@ -38,6 +38,7 @@ export interface AppSettings {
   auto_translate: boolean;
   tts_volume: number;
   duck_bgm?: boolean;
+  prefetch_count?: number;
   global_speed_mult: number;
 }
 

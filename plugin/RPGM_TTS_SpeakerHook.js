@@ -185,6 +185,8 @@
     let requestSeq = 0;
     let audioCtx = null;
     let bgmDucked = false;
+    let livePrefetchCount = 30;
+    let lastConfigVersion = "";
 
     function setBgmDuck(duckFactor) {
         try {
@@ -221,10 +223,17 @@
         restoreBgm();
     }
 
-    function playWithGain(url, gainVal, duckFactor) {
+    function playWithGain(url, gainVal, duckFactor, speedVal) {
         const audio = new Audio(url);
         currentAudio = audio;
         currentAudioUrl = url;
+
+        const rate = Math.max(0.5, Math.min(2.0, speedVal || 1.0));
+        audio.playbackRate = rate;
+        try {
+            audio.preservesPitch = true;
+            audio.webkitPreservesPitch = true;
+        } catch (_) {}
 
         if (gainVal > 1.01) {
             try {
@@ -277,6 +286,7 @@
         try {
             let liveVol = VOLUME;
             let duckFactor = 0.35;
+            let liveSpeed = 1.0;
             fetch(SPEAK_URL, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
@@ -289,12 +299,22 @@
                     if (!isNaN(hdrVol)) liveVol = Math.max(0, Math.min(3.0, hdrVol));
                     const hdrDuck = parseFloat(res.headers.get("X-TTS-Duck"));
                     if (!isNaN(hdrDuck)) duckFactor = Math.max(0.1, Math.min(1.0, hdrDuck));
+                    const hdrSpd = parseFloat(res.headers.get("X-TTS-Speed"));
+                    if (!isNaN(hdrSpd)) liveSpeed = Math.max(0.5, Math.min(2.0, hdrSpd));
+                    const hdrPre = parseInt(res.headers.get("X-TTS-Prefetch"), 10);
+                    if (!isNaN(hdrPre)) livePrefetchCount = Math.max(0, Math.min(50, hdrPre));
+                    const hdrVer = res.headers.get("X-TTS-Config-Version");
+                    if (hdrVer && lastConfigVersion && hdrVer !== lastConfigVersion) {
+                        prefetchedRecent.clear();
+                        prefetchUpcoming(payload.raw_text);
+                    }
+                    if (hdrVer) lastConfigVersion = hdrVer;
                     return res.blob();
                 })
                 .then((blob) => {
                     if (!blob || blob.size < 100 || mySeq !== requestSeq) return;
                     const url = URL.createObjectURL(blob);
-                    playWithGain(url, liveVol, duckFactor);
+                    playWithGain(url, liveVol, duckFactor, liveSpeed);
                 })
                 .catch(() => {});
         } catch (_) {}
@@ -321,6 +341,7 @@
 
     function collectUpcomingDialogues(maxCount, currentRawText) {
         const items = [];
+        if (maxCount <= 0) return items;
         try {
             const interp = getActiveInterpreter();
             if (!interp || !Array.isArray(interp._list)) return items;
@@ -334,7 +355,7 @@
             const STOP_CODES = new Set([0, 102, 103, 104, 115, 119, 201, 353, 354]);
 
             let i = startIdx;
-            const limit = Math.min(list.length, startIdx + 300);
+            const limit = Math.min(list.length, startIdx + 550);
             while (i < limit && items.length < maxCount) {
                 const cmd = list[i];
                 if (!cmd) break;
@@ -365,12 +386,12 @@
     }
 
     function prefetchUpcoming(currentRawText) {
-        const upcoming = collectUpcomingDialogues(15, currentRawText);
+        const upcoming = collectUpcomingDialogues(livePrefetchCount, currentRawText);
         if (!upcoming.length) return;
         const now = Date.now();
-        // Prune old signatures
+        // Prune old signatures (10-min sliding window TTL)
         for (const [k, ts] of prefetchedRecent.entries()) {
-            if (now - ts > 120000) prefetchedRecent.delete(k);
+            if (now - ts > 600000) prefetchedRecent.delete(k);
         }
         const fresh = upcoming.filter((it) => {
             const sig = `${it.speaker}|${it.raw_text}`;

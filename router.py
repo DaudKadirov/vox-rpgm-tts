@@ -124,12 +124,14 @@ CORS(app)
 
 state_lock = threading.RLock()
 audio_cache: OrderedDict[tuple, tuple[bytes, str]] = OrderedDict()
-CACHE_MAX = 500
+CACHE_MAX = 600
 
-prefetch_queue: deque = deque(maxlen=60)
+prefetch_queue: deque = deque(maxlen=96)
+last_prefetched_items: deque = deque(maxlen=40)
 prefetch_event = threading.Event()
 live_requests_in_flight = 0
 live_count_lock = threading.Lock()
+config_version = 1
 
 current_speaker_state = {
     "game_title": "",
@@ -435,7 +437,10 @@ def synthesize_audio(text: str, voice: str, speed: float, pitch: str, response_f
 
     vol_key = round(tts_volume, 2) if use_silero else 1.0
     ver_key = silero_ver if use_silero else "edge"
-    cache_key = (engine, ver_key, text, voice, round(speed, 2), pitch, response_format, vol_key)
+    # For Silero, playback speed is applied smoothly at 0ms in HTML5 Audio (preservesPitch=true),
+    # so changing speed NEVER invalidates the cached WAV!
+    spd_key = 1.0 if use_silero else round(speed, 2)
+    cache_key = (engine, ver_key, text, voice, spd_key, pitch, response_format, vol_key)
     with state_lock:
         if cache_key in audio_cache:
             audio_cache.move_to_end(cache_key)
@@ -446,7 +451,7 @@ def synthesize_audio(text: str, voice: str, speed: float, pitch: str, response_f
         wav_bytes = silero_engine.synthesize(
             text=text,
             voice=voice,
-            speed=max(0.6, min(1.8, float(speed))),
+            speed=1.0,
             pitch_hz=_parse_pitch_hz(pitch),
             gain=tts_volume,
         )
@@ -720,7 +725,8 @@ def translate_to_russian(text: str) -> str:
 
 
 def translate_batch_to_russian(texts: list[str]) -> None:
-    """Translate multiple upcoming dialogue lines in ONE fast HTTP request and populate translation_cache."""
+    """Translate upcoming dialogue lines in safe chunks of up to 8 lines (~1200 chars)
+    so Line #2-#9 are ready in ~0.15s and Google never hits 414 URI Too Long."""
     pending = []
     seen = set()
     with state_lock:
@@ -730,44 +736,68 @@ def translate_batch_to_russian(texts: list[str]) -> None:
                 pending.append(t)
     if not pending:
         return
-    if len(pending) == 1:
-        translate_to_russian(pending[0])
-        return
+
+    # Group into small chunks (max 8 lines or ~1100 chars per request)
+    chunks: list[list[str]] = []
+    cur: list[str] = []
+    cur_len = 0
+    for t in pending:
+        if cur and (len(cur) >= 8 or cur_len + len(t) > 1100):
+            chunks.append(cur)
+            cur = []
+            cur_len = 0
+        cur.append(t)
+        cur_len += len(t) + 6
+    if cur:
+        chunks.append(cur)
 
     sep = "\n§§§\n"
-    joined = sep.join(pending)
-    src_lang = "ja" if re.search(r"[\u3040-\u30ff]", joined) else "auto"
-    full_ru = _call_translator_raw(joined, src_lang, allow_mymemory=False)
-    if full_ru:
-        parts = [p.strip() for p in re.split(r"\s*§§§\s*", full_ru)]
-        if len(parts) == len(pending):
-            with state_lock:
-                for src, dst in zip(pending, parts):
-                    if dst:
-                        translation_cache[src] = dst
-                while len(translation_cache) > TRANS_CACHE_MAX:
-                    translation_cache.popitem(last=False)
-            return
+    for grp in chunks:
+        if len(grp) == 1:
+            translate_to_russian(grp[0])
+            continue
+        joined = sep.join(grp)
+        src_lang = "ja" if re.search(r"[\u3040-\u30ff]", joined) else "auto"
+        full_ru = _call_translator_raw(joined, src_lang, allow_mymemory=False)
+        if full_ru:
+            parts = [p.strip() for p in re.split(r"\s*§§§\s*", full_ru)]
+            if len(parts) == len(grp):
+                with state_lock:
+                    for src, dst in zip(grp, parts):
+                        if dst:
+                            translation_cache[src] = dst
+                    while len(translation_cache) > TRANS_CACHE_MAX:
+                        translation_cache.popitem(last=False)
+                continue
+        for t in grp:
+            translate_to_russian(t)
 
-    # Safe per-item fallback if separator count didn't match
-    for t in pending:
-        translate_to_russian(t)
+
+def requeue_recent_prefetch() -> None:
+    """Bump config_version and immediately re-render recent upcoming lines when user edits a character/setting."""
+    global config_version
+    with state_lock:
+        config_version += 1
+        if last_prefetched_items:
+            for it in list(last_prefetched_items):
+                prefetch_queue.append(it)
+            prefetch_event.set()
 
 
 def prefetch_worker_loop() -> None:
-    """Low-priority background worker that pre-translates & pre-synthesizes upcoming game dialogue lines."""
+    """Low-priority background worker that pre-translates & pre-synthesizes upcoming game dialogue lines
+    in waves of 8 so the nearest lines are ready within ~0.3s while the full 30-line window fills behind them."""
     while True:
         prefetch_event.wait(timeout=1.0)
         prefetch_event.clear()
 
         while True:
-            # Always yield to live /speak requests first
             while live_requests_in_flight > 0:
                 time.sleep(0.05)
 
             batch: list[dict] = []
             with state_lock:
-                while prefetch_queue and len(batch) < 15:
+                while prefetch_queue and len(batch) < 8:
                     batch.append(prefetch_queue.popleft())
             if not batch:
                 break
@@ -811,11 +841,9 @@ def prefetch_worker_loop() -> None:
             if not prepared:
                 continue
 
-            # 1. Batch-translate all 6 upcoming lines in a single ~0.15s HTTP call
             if do_translate and to_translate:
                 translate_batch_to_russian(to_translate)
 
-            # 2. Pre-synthesize each line into audio_cache while yielding to any live /speak
             for cleaned_src, has_known_speaker, profile in prepared:
                 while live_requests_in_flight > 0:
                     time.sleep(0.05)
@@ -882,16 +910,17 @@ def receive_speaker():
 
 @app.route("/prefetch", methods=["POST"])
 def prefetch_upcoming():
-    """Accept upcoming 5-7 dialogue boxes peeked from Game_Interpreter._list and pre-warm cache in background."""
+    """Accept upcoming dialogue boxes peeked from Game_Interpreter._list and pre-warm cache in background."""
     data = request.get_json(silent=True) or {}
     items = data.get("items") or []
     if not isinstance(items, list) or not items:
         return jsonify({"ok": True, "queued": 0})
     queued = 0
     with state_lock:
-        for it in items[:18]:
+        for it in items[:55]:
             if isinstance(it, dict) and it.get("raw_text"):
                 prefetch_queue.append(it)
+                last_prefetched_items.append(it)
                 queued += 1
     if queued:
         prefetch_event.set()
@@ -999,17 +1028,23 @@ def _handle_direct_game_speak():
         audio_bytes, mime = synthesize_audio(spoken_ru, final_voice, final_speed, final_pitch, "mp3")
         if not audio_bytes:
             return Response(b"", status=204)
-        # For Silero, gain is baked into WAV PCM directly; for Edge MP3, game applies GainNode boost
-        game_gain = 1.0 if (engine == "silero" and silero_engine.is_available) else tts_volume
+        using_silero = (engine == "silero" and silero_engine.is_available)
+        # For Silero: gain is baked into WAV PCM, speed runs via Chromium playbackRate (preservesPitch=true)
+        game_gain = 1.0 if using_silero else tts_volume
+        game_speed = final_speed if using_silero else 1.0
+        prefetch_cnt = max(0, min(50, int(settings.get("prefetch_count", 30))))
         return Response(
             audio_bytes,
             mimetype=mime,
             headers={
                 "Content-Length": str(len(audio_bytes)),
-                "Access-Control-Expose-Headers": "X-TTS-Speaker, X-TTS-Volume, X-TTS-Duck",
+                "Access-Control-Expose-Headers": "X-TTS-Speaker, X-TTS-Volume, X-TTS-Duck, X-TTS-Speed, X-TTS-Prefetch, X-TTS-Config-Version",
                 "X-TTS-Speaker": base64.b64encode(profile.get("display_name", canonical).encode("utf-8")).decode("ascii"),
                 "X-TTS-Volume": f"{game_gain:.2f}",
                 "X-TTS-Duck": "0.30" if duck_bgm else "1.00",
+                "X-TTS-Speed": f"{game_speed:.2f}",
+                "X-TTS-Prefetch": str(prefetch_cnt),
+                "X-TTS-Config-Version": str(config_version),
             },
         )
     except Exception as e:
@@ -1226,6 +1261,7 @@ def api_quick_gender():
         entry.pop("auto_added", None)
         chars[key] = entry
         save_config(config)
+    requeue_recent_prefetch()
     return jsonify({"ok": True, "character": entry})
 
 
@@ -1281,6 +1317,7 @@ def api_save_character():
         entry["gender_confident"] = True
         chars[key] = entry
         save_config(config)
+    requeue_recent_prefetch()
     return jsonify({"ok": True, "character": entry})
 
 
@@ -1320,9 +1357,13 @@ def api_save_settings():
             st["tts_volume"] = round(max(0.0, min(3.0, float(data["tts_volume"]))), 2)
         if "duck_bgm" in data:
             st["duck_bgm"] = bool(data["duck_bgm"])
+        if "prefetch_count" in data:
+            st["prefetch_count"] = max(0, min(50, int(data["prefetch_count"])))
         if "global_speed_mult" in data:
             st["global_speed_mult"] = round(max(0.5, min(2.0, float(data["global_speed_mult"]))), 2)
         save_config(config)
+    if any(k in data for k in ("tts_engine", "silero_version", "tts_volume", "auto_translate", "mute_narrator")):
+        requeue_recent_prefetch()
     return jsonify({"ok": True, "settings": st})
 
 
