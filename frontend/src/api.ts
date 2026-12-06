@@ -30,6 +30,7 @@ export interface HistoryEntry {
 
 export interface AppSettings {
   tts_engine?: "silero" | "edge";
+  silero_version?: "v5" | "v4";
   tts_backend_url: string;
   strip_speaker_name: boolean;
   mute_narrator: boolean;
@@ -52,6 +53,7 @@ export interface SpeakerState {
 
 export interface RouterState {
   backend_ok: boolean;
+  silero_status?: { installed: boolean; loaded: boolean; version?: string; error?: string | null };
   current_speaker: SpeakerState;
   settings: AppSettings;
   characters: Record<string, CharacterProfile>;

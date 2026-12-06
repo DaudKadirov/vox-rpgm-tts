@@ -25,11 +25,14 @@ echo [2/5] Устанавливаю Python-зависимости и CPU-вер�
 ".venv\Scripts\pip.exe" install -r requirements.txt
 ".venv\Scripts\pip.exe" install --index-url https://download.pytorch.org/whl/cpu torch
 
-:: 3. Download Silero v4 Russian model (~38 MB)
-echo [3/5] Проверяю / скачиваю русскую модель Silero v4...
+:: 3. Download Silero v5 (default, ~139 MB) and v4 (~38 MB) Russian models over IPv4
+echo [3/5] Скачиваю русские модели Silero v5 и v4...
 if not exist "models" mkdir models
+if not exist "models\v5_ru.pt" (
+    curl.exe -4 -L --retry 5 --retry-delay 2 -o "models\v5_ru.pt" "https://models.silero.ai/models/tts/ru/v5_ru.pt"
+)
 if not exist "models\v4_ru.pt" (
-    ".venv\Scripts\python.exe" -c "import requests; r=requests.get('https://models.silero.ai/models/tts/ru/v4_ru.pt', stream=True, timeout=60); r.raise_for_status(); open('models/v4_ru.pt','wb').write(r.content); print('Silero v4_ru.pt загружен!')"
+    curl.exe -4 -L --retry 5 --retry-delay 2 -o "models\v4_ru.pt" "https://models.silero.ai/models/tts/ru/v4_ru.pt"
 )
 
 :: 4. Create default openai-edge-tts/.env if missing

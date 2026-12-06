@@ -306,8 +306,8 @@ export default function App() {
                   ? "Edge TTS • Облако"
                   : "Edge TTS • Офлайн"
                 : state?.backend_ok
-                  ? "Silero v4 • Локально"
-                  : "Silero v4 • Загрузка..."}
+                  ? `Silero ${state?.silero_status?.version || "v5"} • Локально`
+                  : `Silero ${state?.silero_status?.version || "v5"} • Загрузка...`}
             </span>
           </div>
         </div>
@@ -865,21 +865,33 @@ export default function App() {
                       <div>
                         <div style={{ fontSize: 14, fontWeight: 600 }}>Движок озвучки</div>
                         <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
-                          Silero v4 работает на CPU за ~0.2с без лимитов; Edge TTS — облачные голоса Microsoft
+                          Silero v5 — лучшие ударения и вопросы; Silero v4 — чуть быстрее и легче; Edge — облако Microsoft
                         </div>
                       </div>
                       <SegmentedControl
                         label="Движок озвучки"
-                        value={settings.tts_engine || "silero"}
+                        value={
+                          settings.tts_engine === "edge"
+                            ? "edge"
+                            : `silero_${settings.silero_version || state?.silero_status?.version || "v5"}`
+                        }
                         onValueChange={async (val) => {
-                          const engine = val as "silero" | "edge";
-                          await saveSettings({ tts_engine: engine });
+                          if (val === "edge") {
+                            await saveSettings({ tts_engine: "edge" });
+                            notify("Движок: Edge TTS (облако)");
+                          } else if (val === "silero_v4") {
+                            await saveSettings({ tts_engine: "silero", silero_version: "v4" });
+                            notify("Переключаю на Silero v4 (локально)...");
+                          } else {
+                            await saveSettings({ tts_engine: "silero", silero_version: "v5" });
+                            notify("Переключаю на Silero v5 (локально)...");
+                          }
                           await refresh();
-                          notify(engine === "silero" ? "Движок: Silero v4 (локально)" : "Движок: Edge TTS (облако)");
                         }}
                         options={[
-                          { value: "silero", label: "Silero v4 (Локально)" },
-                          { value: "edge", label: "Edge TTS (Облако)" },
+                          { value: "silero_v5", label: "Silero v5" },
+                          { value: "silero_v4", label: "Silero v4" },
+                          { value: "edge", label: "Edge TTS" },
                         ]}
                       />
                     </div>

@@ -203,6 +203,7 @@ def save_config(cfg: dict) -> None:
 
 
 config = load_config()
+silero_engine.set_version(config.get("settings", {}).get("silero_version", "v5"))
 
 
 def infer_gender(name: str, face: str = "", sprite: str = "", raw_text: str = "") -> tuple[str, bool]:
@@ -420,19 +421,22 @@ def synthesize_audio(text: str, voice: str, speed: float, pitch: str, response_f
     with state_lock:
         settings = dict(config.get("settings", {}))
     engine = settings.get("tts_engine", "silero")
+    silero_ver = settings.get("silero_version", "v5")
     tts_volume = max(0.0, min(3.0, float(settings.get("tts_volume", 1.8))))
     use_silero = (engine == "silero" and silero_engine.is_available) or (voice.startswith("silero:") and silero_engine.is_available)
     if engine == "edge":
         use_silero = False
 
     vol_key = round(tts_volume, 2) if use_silero else 1.0
-    cache_key = (engine, text, voice, round(speed, 2), pitch, response_format, vol_key)
+    ver_key = silero_ver if use_silero else "edge"
+    cache_key = (engine, ver_key, text, voice, round(speed, 2), pitch, response_format, vol_key)
     with state_lock:
         if cache_key in audio_cache:
             audio_cache.move_to_end(cache_key)
             return audio_cache[cache_key]
 
     if use_silero:
+        silero_engine.set_version(silero_ver)
         wav_bytes = silero_engine.synthesize(
             text=text,
             voice=voice,
@@ -1229,8 +1233,11 @@ def api_save_settings():
             st["mute_narrator"] = bool(data["mute_narrator"])
         if "tts_engine" in data and data["tts_engine"] in ("silero", "edge"):
             st["tts_engine"] = data["tts_engine"]
-            if data["tts_engine"] == "silero":
-                silero_engine.warmup_async()
+        if "silero_version" in data and data["silero_version"] in ("v5", "v4"):
+            st["silero_version"] = data["silero_version"]
+            silero_engine.set_version(data["silero_version"])
+        if st.get("tts_engine", "silero") == "silero" and ("tts_engine" in data or "silero_version" in data):
+            silero_engine.warmup_async()
         if "auto_hook_games" in data:
             st["auto_hook_games"] = bool(data["auto_hook_games"])
         if "auto_translate" in data:

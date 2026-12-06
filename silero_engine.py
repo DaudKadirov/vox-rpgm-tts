@@ -10,7 +10,16 @@ from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
 BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = BASE_DIR / "models" / "v4_ru.pt"
+MODEL_V5_PATH = BASE_DIR / "models" / "v5_ru.pt"
+MODEL_V4_PATH = BASE_DIR / "models" / "v4_ru.pt"
+
+
+def get_model_path_for(version: str = "v5") -> Path:
+    if version == "v4" and MODEL_V4_PATH.exists() and MODEL_V4_PATH.stat().st_size > 10_000_000:
+        return MODEL_V4_PATH
+    if MODEL_V5_PATH.exists() and MODEL_V5_PATH.stat().st_size > 50_000_000:
+        return MODEL_V5_PATH
+    return MODEL_V4_PATH
 
 SILERO_VOICES = [
     {"id": "silero:baya", "label": "Бая (Silero RU, ж — звонкий)", "gender": "F", "speaker": "baya"},
@@ -199,8 +208,10 @@ def _split_chunks(text: str, max_len: int = 420) -> list[str]:
 
 
 class SileroEngine:
-    def __init__(self, sample_rate: int = 24000):
+    def __init__(self, sample_rate: int = 24000, version: str = "v5"):
         self.sample_rate = sample_rate
+        self._desired_version = version if version in ("v5", "v4") else "v5"
+        self._loaded_version: str | None = None
         self._lock = threading.Lock()
         self._infer_lock = threading.Lock()
         self._model = None
@@ -209,37 +220,65 @@ class SileroEngine:
         self._ready = False
         self._error: str | None = None
 
+    def set_version(self, version: str) -> None:
+        ver = "v4" if version == "v4" else "v5"
+        with self._lock:
+            if ver == self._desired_version and self._loaded_version == ver:
+                return
+            self._desired_version = ver
+            if self._loaded_version != ver:
+                self._ready = False
+                self._model = None
+                self._loaded_version = None
+
+    @property
+    def active_version(self) -> str:
+        p = get_model_path_for(self._desired_version)
+        return "v5" if p == MODEL_V5_PATH and p.exists() else "v4"
+
     @property
     def is_available(self) -> bool:
-        return MODEL_PATH.exists() and MODEL_PATH.stat().st_size > 10_000_000
+        p = get_model_path_for(self._desired_version)
+        return p.exists() and p.stat().st_size > 10_000_000
 
     @property
     def status(self) -> dict:
+        installed = []
+        if MODEL_V5_PATH.exists() and MODEL_V5_PATH.stat().st_size > 50_000_000:
+            installed.append("v5")
+        if MODEL_V4_PATH.exists() and MODEL_V4_PATH.stat().st_size > 10_000_000:
+            installed.append("v4")
         return {
             "installed": self.is_available,
             "loaded": self._ready,
+            "version": self.active_version,
+            "installed_versions": installed,
             "error": self._error,
         }
 
     def ensure_loaded(self) -> None:
-        if self._ready and self._model is not None:
+        target_ver = self.active_version
+        if self._ready and self._model is not None and self._loaded_version == target_ver:
             return
         with self._lock:
-            if self._ready and self._model is not None:
+            target_ver = self.active_version
+            if self._ready and self._model is not None and self._loaded_version == target_ver:
                 return
+            model_path = get_model_path_for(self._desired_version)
             if not self.is_available:
-                self._error = f"Model not found: {MODEL_PATH}"
+                self._error = f"Model not found: {model_path}"
                 raise FileNotFoundError(self._error)
             try:
                 import numpy as np
                 import torch
 
                 torch.set_num_threads(4)
-                model = torch.package.PackageImporter(str(MODEL_PATH)).load_pickle("tts_models", "model")
+                model = torch.package.PackageImporter(str(model_path)).load_pickle("tts_models", "model")
                 model.to(torch.device("cpu"))
                 self._torch = torch
                 self._np = np
                 self._model = model
+                self._loaded_version = target_ver
                 self._ready = True
                 self._error = None
             except Exception as e:

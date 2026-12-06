@@ -1,6 +1,7 @@
 {
   "settings": {
     "tts_engine": "silero",
+    "silero_version": "v5",
     "tts_backend_url": "http://127.0.0.1:5050/v1/audio/speech",
     "tts_api_key": "local-tts-key",
     "strip_speaker_name": true,
