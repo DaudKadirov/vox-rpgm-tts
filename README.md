@@ -1,141 +1,113 @@
-# VOX Studio — Живая русская озвучка по персонажам для RPG Maker MV / MZ
+# VOX Studio — Real-Time Multi-Character AI Voiceover (TTS) for RPG Maker MV / MZ
 
-**VOX Studio** — это нативное Windows-приложение в строгой чёрно-белой тёмной теме (на базе [uiarc.dev](https://uiarc.dev) и `pywebview`), которое добавляет **мгновенную русскую озвучку с разными голосами персонажей** в **любую игру на RPG Maker MV или MZ**.
+**English** | **[Русская версия (README.ru.md)](README.ru.md)**
 
-Работает **самостоятельно** (сам переводит японские/английские реплики на русский перед озвучкой), а также полностью совместимо с **MTool**, **LunaTranslator** и готовыми русификаторами.
+**VOX Studio** is a native Windows desktop application (built with [Arc UI](https://uiarc.dev) + `pywebview`) that adds **instant, multi-character neural voiceover (TTS)** to **any RPG Maker MV or RPG Maker MZ game**.
 
----
-
-## Главные фишки
-
-- **Молниеносная озвучка (~5–15 мс на репликах в катсценах):**
-  - Встроенный **локальный нейродвижок Silero TTS v5** по умолчанию (улучшенные русские ударения, омографы и вопросительные интонации; работает на CPU за ~0.25–0.35 сек без видеокарты и без облачных лимитов) + возможность в 1 клик переключиться на более лёгкий **Silero v4** (~0.16 сек) или облачный **Edge TTS** (`travisvn/openai-edge-tts` с поддержкой `pitch` и IPv4-фиксом).
-  - **Предгенерация на 30 реплик вперёд (скользящее окно `0–50`):** плагин внутри игры читает очередь событий `Game_Interpreter._list`, переводит следующие реплики мини-пачками по 8 штук и заранее синтезирует их в кэш (до 600 фраз), постоянно догружая по `+1` реплике на каждый клик. Со второй реплики озвучка стартует за **5–15 миллисекунд**! При изменении голоса/тона/громкости очередь автоматически перегенерируется в фоне.
-- **Автоматическое определение персонажей и пола:**
-  - Читает говорящего напрямую из движка игры (`speakerName`, теги `\n<Имя>`, 1-я строка диалога, `\n[id]`, портрет `faceName`, спрайт `\F[...]`).
-  - Сам определяет пол новых NPC по имени, портрету и японским речевым маркерам (`俺`/`僕`/`だぜ` vs `あたし`/`わよ`/`かしら`) и раздаёт разным персонажам разные голоса без повторений.
-  - **Исправление пола в 1 клик (`Женский` / `Мужской`):** если алгоритм ошибся и дал девушке мужской голос — один клик прямо на главном экране (или в ленте реплик) мгновенно меняет голос и проигрывает превью.
-- **Комфортный звук поверх игры:**
-  - **Усиление голоса до 300%** с пиковой нормализацией и мягким лимитером (без хрипа).
-  - **Авто-приглушение музыки игры (BGM Ducking):** плавно снижает громкость фоновой музыки до 30% на время речи и возвращает обратно, когда фраза заканчивается.
-  - **Мгновенное прерывание:** клик по следующей реплике моментально обрывает предыдущую озвучку — голоса никогда не накладываются друг на друга.
-- **Полный автомат для любых игр RPG Maker MV / MZ:**
-  - Фоновый авто-вотчер сам замечает запуск новой игры на RPG Maker MV/MZ и аккуратно подключает плагин (с резервной копией `plugins.js.tts_backup`).
+It works **completely standalone** (automatically translating Japanese or English game dialogue into Russian before speaking) and is also 100% compatible with **MTool**, **LunaTranslator**, and fan translations.
 
 ---
 
-## Как это работает (архитектура)
+## Key Features
+
+- **Near-Zero Latency (~5–15 ms in cutscenes):**
+  - **Local Neural Silero TTS v5** by default (natural Russian stress, homographs, and question intonation; runs locally on CPU in ~0.25–0.35s with no GPU and zero cloud limits).
+  - **1-Click Engine Switcher:** switch live in Settings between **Silero v5**, lighter **Silero v4** (~0.16s), and cloud **Microsoft Edge TTS** (`openai-edge-tts` with native `pitch` support and IPv4 stability fixes).
+  - **30-Line Sliding-Window Lookahead Prefetch (0–50 configurable):** the in-game hook peeks ahead in `Game_Interpreter._list`, batch-translates upcoming lines in chunks of 8, and pre-synthesizes audio into a 600-line LRU cache. After the first line, dialogue playback starts in **5–15 ms**. Editing any character's voice, pitch, or volume automatically re-renders queued lines in the background.
+  - **Instant 0 ms Speech Speed:** Silero playback speed is applied via pitch-preserving `audio.playbackRate`, so tweaking speed never invalidates the cache.
+- **Automatic Character & Gender Detection:**
+  - Reads the active speaker directly from the RPG Maker engine: MZ `speakerName()`, MV Yanfly/VisuStella `\n<Name>`, first-line speaker headers, `\n[id]`, `faceName`, `LL_StandingPicture` (`\F[...]`, `\F1[...]`, `\F2[...]`), and `PhoneChatMessage` smartphone chat bubbles.
+  - Automatically strips RPG Maker & plugin control codes (`\F1[...]`, `\AA[...]`, `\FH[...]`, `\C[...]`, `\!`, etc.) and resolves `\n[id]` / `\V[id]`.
+  - Infers character gender from names, portraits, and Japanese speech markers (`俺`/`僕`/`だぜ` vs `あたし`/`わよ`/`かしら`), assigning distinct voices from a least-used pool.
+  - **1-Click Gender Flip (`F` / `M`):** fix any misclassified character right from the Live Banner or Live Feed with instant audio preview.
+- **Resilient 4-Tier Auto-Translation Failover:**
+  - Automatically translates Japanese and English dialogues to Russian with 4-tier failover (`clients5.google.com` → `translate.googleapis.com` → `dict-chrome-ex` → `MyMemory`) and automatic 10-minute cooldown on `429`/`403`.
+- **Clean In-Game Audio Mixing:**
+  - **Up to 300% Voice Boost** with peak normalization and soft `tanh` limiter (no clipping).
+  - **Automatic BGM Ducking:** smoothly lowers game background music to 30% while a character speaks and restores it immediately afterward.
+  - **Instant Interruption:** clicking to the next dialogue box immediately cancels the previous line so voices never overlap.
+- **Zero-Config Auto-Watcher for RPG Maker MV / MZ:**
+  - Silently detects any running RPG Maker MV/MZ game in the background and installs `RPGM_TTS_SpeakerHook.js` with an automatic `plugins.js.tts_backup`, displaying a restart notice in the Live tab.
+
+---
+
+## Architecture
 
 ```text
-[Любая игра RPG Maker MV / MZ + RPGM_TTS_SpeakerHook.js]
-   │  1. Появилась реплика -> POST /speak { speaker, raw_text }
-   │  2. Заглядывает на 30 реплик вперёд -> POST /prefetch { items[30] }
+[Any RPG Maker MV / MZ Game + RPGM_TTS_SpeakerHook.js]
+   │  1. Dialogue opens -> POST /speak { speaker, raw_text }
+   │  2. Peeks 30 lines ahead -> POST /prefetch { items[30] }
    ▼
-[VOX Studio (desktop_app.py + router.py на localhost:5055)]
-   │  3. Батч-перевод на русский (Google Translate с keep-alive пулом и кэшем)
-   │  4. Подбор голоса + тона (pitch) + скорости из voices.json
-   │  5. Синтез WAV через локальный Silero v4 (~0.18с) или MP3 через Edge TTS (:5050)
-   │  6. Нормализация + усиление до 300% + кэш на 300 фраз
+[VOX Studio (desktop_app.py + router.py on 127.0.0.1:5055)]
+   │  3. 4-tier failover batch translation (JP/EN -> RU, 600-line cache)
+   │  4. Character voice + pitch + speed lookup from voices.json
+   │  5. Local Silero v5/v4 WAV (~0.16–0.35s) or Edge TTS MP3 (:5050)
+   │  6. Peak normalization + up to 300% gain + 600-item audio cache
    ▼
-[Встроенный звук игры (HTML5 Audio + Web Audio GainNode)]
-   └─ Мгновенно обрывает прошлую фразу, приглушает BGM до 30% и проигрывает голос!
+[In-Game HTML5 Audio + Web Audio GainNode]
+   └─ Aborts previous line, ducks BGM to 30%, applies 0ms playbackRate & speaks!
 ```
 
 ---
 
-## Быстрая установка (Windows 10 / 11)
+## Quick Start (Windows 10 / 11)
 
-### Требования
-- **Python 3.10+** (добавленный в `PATH`)
-- **Node.js 18+** (для сборки React-интерфейса)
-- **Microsoft Edge WebView2** (уже встроен в Windows 10/11)
+### Requirements
+- **Python 3.10+** (in `PATH`)
+- **Node.js 18+** (to build the React UI)
+- **Microsoft Edge WebView2** (pre-installed on Windows 10/11)
 
-### Установка в 1 клик
-1. Склонируй репозиторий:
+### 1-Click Install
+1. Clone the repository:
    ```bash
    git clone https://github.com/DaudKadirov/vox-rpgm-tts.git
    cd vox-rpgm-tts
    ```
-2. Запусти **`setup.bat`** — скрипт автоматически:
-   - создаст виртуальное окружение `.venv`;
-   - установит Python-зависимости и лёгкую CPU-версию PyTorch;
-   - скачает русские модели **Silero v5** (`models/v5_ru.pt`, ~139 МБ) и **Silero v4** (`models/v4_ru.pt`, ~38 МБ);
-   - соберёт интерфейс на React + `uiarc.dev` (`frontend/dist`);
-   - скомпилирует нативный лаунчер **`VOX Studio.exe`** (без чёрных окон CMD).
-3. Запусти **`VOX Studio.exe`**!
+2. Run **`setup.bat`** — it automatically:
+   - creates a `.venv` virtual environment;
+   - installs Python dependencies (`flask`, `scipy`, CPU `torch`, `pywebview`, etc.);
+   - downloads local Russian **Silero v5** (`models/v5_ru.pt`, ~139 MB) and **Silero v4** (`models/v4_ru.pt`, ~38 MB);
+   - builds the monochrome React + Arc UI dashboard (`frontend/dist`);
+   - compiles the console-less **`VOX Studio.exe`** launcher.
+3. Launch **`VOX Studio.exe`**!
 
 ---
 
-## Гайд пользователя
+## Usage Guide
 
-### Шаг 1. Подключи игру
-- Открой **`VOX Studio.exe`** и перейди во вкладку **«Игры»**.
-- Нажми **«Добавить игру»** и выбери папку с `Game.exe` (для MV или MZ).
-- Переключи тумблер напротив игры во включённое положение — плагин `RPGM_TTS_SpeakerHook.js` установится автоматически, а оригинал `plugins.js` сохранится в `plugins.js.tts_backup`.
-- *Также работает фоновый авто-вотчер:* если просто запустить любую новую игру RPG Maker MV/MZ при открытом VOX Studio, плагин подключится сам (нужно будет перезапустить эту игру 1 раз, чтобы движок подхватил новый плагин).
+1. **Hook a Game:**
+   - Open **`VOX Studio.exe`** → **Games (Игры)** tab → **Add Game (Добавить игру)** and select the folder containing `Game.exe`.
+   - Toggle the switch on — `RPGM_TTS_SpeakerHook.js` is installed automatically with a backup at `plugins.js.tts_backup`.
+   - *Or just launch any RPG Maker MV/MZ game while VOX Studio is running:* the background watcher hooks it automatically (restart the game once to load the plugin).
+2. **Manage Voices Live:**
+   - **Live (Эфир):** 0–300% volume boost slider, "Now Speaking" hero card with 1-click gender flip (`F`/`M`), quick pitch presets, preview, mute, and a Live Feed where you can fix any past speaker's voice in 1 click.
+   - **Characters (Персонажи):** search, filter (`All` / `Auto` / `Female` / `Male` / `Muted`), pick Silero (`baya`, `kseniya`, `xenia`, `aidar`, `eugene`) or Edge voices, and fine-tune pitch (`-24..+24 Hz`) and speed (`0.7x–1.5x`).
+   - **Settings (Настройки):** switch between `Silero v5` / `Silero v4` / `Edge TTS`, adjust lookahead prefetch (`0–50` lines), global speed, BGM ducking, auto-translate, and narrator mute.
 
-### Шаг 2. Играй и управляй озвучкой на лету
-В окне **VOX Studio** 4 вкладки:
-
-1. **Эфир (главный экран)**
-   - **Слайдер громкости (`0%–300%`)** прямо сверху — если музыка игры громкая, подкрути до `180%–250%`.
-   - **Карточка «Сейчас говорит»:** показывает текущего персонажа и переведённый текст.
-     - Ошибся алгоритм и дал девушке мужской голос? Нажми **«Женский»** прямо на карточке — голос мгновенно сменится, сохранится навсегда и сразу проиграет эту фразу новым голосом.
-     - Тут же можно быстро сменить **Тембр** (`Бас` / `Ниже` / `Ровный` / `Звонкий` / `Выше`), прослушать фразу (`▶`) или заглушить персонажа (`Мут`).
-   - **Лента реплик:** на каждой прошлой фразе есть мини-кнопки **`Ж` / `М`**, повтор `▶` и переход к редактору `⚙` — можно исправить голос даже персонажу, чью реплику ты уже прокликал.
-
-2. **Персонажи**
-   - Поиск по русскому или японскому имени и фильтры (`Все` / `Авто` / `Жен.` / `Муж.` / `Мут`).
-   - Выбор конкретного голоса:
-     - **Silero v4 (локальные русские актёры):** `Бая` (звонкий ж), `Ксения` (мягкий ж), `Ксения 2` (спокойный ж), `Айдар` (молодой м), `Евгений` (глубокий м).
-     - **Edge TTS (облачные):** `Светлана`, `Дмитрий` и мультиязычные голоса.
-   - Плавные слайдеры **Высоты тона (`-24..+24 Гц`)** и **Скорости речи (`0.7x–1.5x`)** — все изменения сохраняются автоматически.
-
-3. **Игры**
-   - Список всех найденных и добавленных игр с бейджами движка (`MZ` / `MV`) и тумблерами вкл/выкл.
-   - Отключение тумблера полностью удаляет плагин из игры.
-
-4. **Настройки**
-   - **Движок озвучки:** мгновенное переключение между `Silero v5` (лучшие ударения и интонации), `Silero v4` (чуть быстрее и легче) и `Edge TTS` (облако Microsoft).
-   - **Громкость озвучки** (`0%–300%`) и **общий множитель скорости**.
-   - **Приглушать музыку игры во время речи (Ducking)** — снижает BGM до 30%, пока говорит персонаж.
-   - **Автоперевод на русский перед озвучкой** — выключи, если игра уже полностью на русском (с русификатором).
-   - **Вырезать имя персонажа из начала реплики** — чтобы голос не читал «Масиро: Привет!».
-   - **Заглушить рассказчика** — озвучивать только реплики персонажей.
-
----
-
-## Дополнительно
-
-### Подключение к LunaTranslator (опционально)
-По умолчанию **VOX Studio** озвучивает игры напрямую внутри движка и **не требует** LunaTranslator.  
-Но если ты хочешь использовать VOX Studio как OpenAI-совместимый TTS-бэкенд для **LunaTranslator**:
+### Optional: LunaTranslator / CLI Usage
+VOX Studio plays audio directly inside the game and does **not** require LunaTranslator. If you also want to use it as an OpenAI-compatible TTS backend for **LunaTranslator**:
 ```powershell
-.\.venv\Scripts\python.exe configure_luna.py "ПУТЬ\К\ПАПКЕ\LunaTranslator"
+.\.venv\Scripts\python.exe configure_luna.py "PATH\TO\LunaTranslator"
 ```
-Скрипт автоматически пропишет `http://127.0.0.1:5055/v1/audio/speech` в `userconfig/config.json` (с бэкапом `config.json.tts_backup`).
 
-### Ручная установка / удаление плагина через консоль
+Manual plugin install/uninstall via CLI:
 ```powershell
-# Установить в игру
 .\.venv\Scripts\python.exe install_plugin.py install "D:\Games\MyRPG"
-
-# Удалить из игры
 .\.venv\Scripts\python.exe install_plugin.py uninstall "D:\Games\MyRPG"
 ```
 
 ---
 
-## Частые вопросы (FAQ)
+## FAQ
 
-- **Плагин установился, но звука нет:** перезапусти игру 1 раз после первого подключения плагина (RPG Maker читает `js/plugins.js` только при запуске).
-- **Первая фраза после запуска VOX Studio звучит через пару секунд, а дальше быстро:** при старте приложения Silero v4 прогревает JIT-кэш на CPU (~5–7 сек), после чего синтез идёт за ~0.18 сек, а предгенерированные реплики — за **5–15 мс**.
-- **Игра уже на русском, перевод не нужен:** открой **Настройки → Автоперевод на русский** и выключи тумблер — озвучка пойдёт сразу без обращений к переводчику.
-- **Где хранятся мои настройки голосов?** В файле `voices.json` рядом с `VOX Studio.exe`.
+- **The game is hooked, but there is no audio:** restart the game once after the plugin is installed — RPG Maker only reads `js/plugins.js` at startup.
+- **First line takes a few seconds after launch, then everything is instant:** Silero warms up its CPU JIT cache once on startup (~8–12s); after that, synthesis takes ~0.2–0.3s and prefetched lines play in **5–15 ms**.
+- **My game is already in Russian:** disable **Auto-translate** in Settings to skip translation completely.
+- **Where are character profiles saved?** In `voices.json` next to `VOX Studio.exe`.
 
 ---
 
-## Благодарности и лицензии
-- [Silero Models](https://github.com/snakers4/silero-models) — локальная нейросетевая русская модель TTS v4.
-- [travisvn/openai-edge-tts](https://github.com/travisvn/openai-edge-tts) (MIT) — OpenAI-совместимая обёртка для Microsoft Edge TTS (дополнена поддержкой нативного `pitch`, принудительным IPv4 и таймаутами).
-- [Arc UI (uiarc.dev)](https://uiarc.dev) (MIT) — библиотека React-компонентов с motion-анимациями.
+## Credits & Licenses
+- [Silero Models](https://github.com/snakers4/silero-models) — local neural Russian TTS models (v5 & v4).
+- [travisvn/openai-edge-tts](https://github.com/travisvn/openai-edge-tts) (MIT) — OpenAI-compatible wrapper for Microsoft Edge TTS (extended with native `pitch`, IPv4 forcing, and timeouts).
+- [Arc UI (uiarc.dev)](https://uiarc.dev) (MIT) — React UI component library.

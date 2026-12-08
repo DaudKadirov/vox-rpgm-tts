@@ -52,6 +52,12 @@ export interface SpeakerState {
   updated_at?: number;
 }
 
+export interface AutoHookedGame {
+  game_dir: string;
+  time: string;
+  status: string;
+}
+
 export interface RouterState {
   backend_ok: boolean;
   silero_status?: { installed: boolean; loaded: boolean; version?: string; error?: string | null };
@@ -59,6 +65,7 @@ export interface RouterState {
   settings: AppSettings;
   characters: Record<string, CharacterProfile>;
   history: HistoryEntry[];
+  auto_hooked_games?: AutoHookedGame[];
   available_voices: VoiceOption[];
 }
 

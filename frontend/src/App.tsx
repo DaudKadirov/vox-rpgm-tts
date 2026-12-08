@@ -355,6 +355,29 @@ export default function App() {
           {/* ==================== TAB 1: LIVE ==================== */}
           <TabsContent value="live">
             <div className="section-stack" style={{ marginTop: 16 }}>
+              {state?.auto_hooked_games && state.auto_hooked_games.length > 0 && (
+                <div
+                  className="hero-card"
+                  style={{
+                    padding: "12px 16px",
+                    gap: 4,
+                    borderColor: "rgba(250,250,250,0.32)",
+                    background: "rgba(250,250,250,0.04)",
+                  }}
+                >
+                  <div style={{ fontSize: 13.5, fontWeight: 600, color: "#FAFAFA" }}>
+                    Новая игра подключена на лету — перезапусти её 1 раз
+                  </div>
+                  <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
+                    Плагин установлен в{" "}
+                    <strong style={{ color: "#E4E4E7", fontWeight: 500 }}>
+                      {state.auto_hooked_games[0].game_dir.split(/[\\/]/).pop()}
+                    </strong>{" "}
+                    ({state.auto_hooked_games[0].time}). Закрой и открой игру заново, чтобы RPG Maker подхватил озвучку.
+                  </div>
+                </div>
+              )}
+
               {settings && (
                 <div className="hero-card" style={{ padding: "14px 18px", gap: 10 }}>
                   <Slider

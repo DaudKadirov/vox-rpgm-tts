@@ -92,16 +92,24 @@ FEMALE_NAME_HINTS = (
     "女", "娘", "母", "姉", "妹", "婆", "おばあ", "おば", "少女", "女性", "彼女",
     "メイド", "シスター", "王女", "姫", "魔女", "巫女", "ちゃん", "夫人", "奥さん",
     "聖女", "修道女", "女騎士", "エルフ", "ヒロイン", "お姉", "ママ",
-    "girl", "woman", "female", "heroine", "maid", "witch", "queen", "princess",
-    "sister", "saint", "lady", "mom", "mother",
     "девуш", "женщ", "мама", "сестр", "бабуш", "принцесс", "горнич", "ведьм", "леди", "святая", "монахин",
+)
+
+FEMALE_EN_HINTS = (
+    "girl", "woman", "female", "heroine", "maid", "witch", "queen", "princess",
+    "sister", "saint", "saintess", "lady", "mom", "mother", "wife", "daughter",
+    "nurse", "aunt", "grandma", "chan",
 )
 
 MALE_NAME_HINTS = (
     "男", "父", "兄", "弟", "爺", "おじ", "主人", "店主", "村長", "商人", "兵",
     "騎士", "王", "魔王", "大男", "親父", "少年", "くん", "ハンター", "忍び", "ゴブリン", "オーク",
-    "boy", "man", "male", "king", "oldman", "guard", "knight", "dad", "father", "goblin", "orc", "bandit",
     "муж", "парен", "отец", "брат", "старик", "хозяин", "торгов", "страж", "рыцар", "гоблин", "орк", "бандит",
+)
+
+MALE_EN_HINTS = (
+    "boy", "man", "male", "king", "oldman", "guard", "knight", "dad", "father",
+    "husband", "son", "uncle", "grandpa", "goblin", "orc", "bandit", "kun",
 )
 
 RU_MALE_A_EXCEPTIONS = {
@@ -219,7 +227,11 @@ def infer_gender(name: str, face: str = "", sprite: str = "", raw_text: str = ""
     combined = f"{name} {face} {sprite}".lower()
     if any(h in combined for h in FEMALE_NAME_HINTS):
         return "F", True
+    if any(re.search(rf"(?<![a-z]){re.escape(h)}(?![a-z])", combined) for h in FEMALE_EN_HINTS):
+        return "F", True
     if any(h in combined for h in MALE_NAME_HINTS):
+        return "M", True
+    if any(re.search(rf"(?<![a-z]){re.escape(h)}(?![a-z])", combined) for h in MALE_EN_HINTS):
         return "M", True
 
     # Japanese speech-style clues from original game line
@@ -239,6 +251,11 @@ def infer_gender(name: str, face: str = "", sprite: str = "", raw_text: str = ""
         if re.search(r"[ая]$", first_word) and len(first_word) >= 3:
             return "F", True
         return "M", False
+
+    # Romanized Japanese / Western common female first-name endings (low confidence)
+    if first_word and re.fullmatch(r"[a-z\-]+", first_word) and len(first_word) >= 3:
+        if (first_word.endswith("ko") and not first_word.endswith("hiko")) or re.search(r"(na|la|ia|ie|ina|ana|isa|esa|elle|ette|lily|aya)$", first_word):
+            return "F", False
 
     # Katakana common female name endings (very rough fallback, non-confident so speech can refine it)
     if re.search(r"(ナ|ラ|リ|ル|ミ|コ|カ|サ|ア|ネ|エ|ィア|リア|リー|ナ)$", name.strip()):
@@ -303,7 +320,8 @@ def ensure_character_profile(speaker_key: str, face: str = "", sprite: str = "",
             if existing.get("auto_added") and not existing.get("gender_confident") and raw_text:
                 gender, confident = infer_gender(speaker_key, face, sprite, raw_text)
                 if confident:
-                    cur_is_female = "Svetlana" in existing.get("voice", "") or "Ava" in existing.get("voice", "") or "Emma" in existing.get("voice", "")
+                    v_low = existing.get("voice", "").lower()
+                    cur_is_female = any(tok in v_low for tok in ("svetlana", "ava", "emma", "seraphina", "vivienne", "baya", "kseniya", "xenia"))
                     if (gender == "F") != cur_is_female:
                         preset = pick_least_used_preset(gender)
                         existing["voice"] = preset["voice"]
@@ -352,15 +370,30 @@ def extract_speaker_from_translated_text(raw: str) -> str | None:
     return None
 
 
+def strip_rpgm_control_codes(text: str) -> str:
+    """Strip RPG Maker MV/MZ & plugin escape codes including numbered ones like \\F1[k1], \\F2[\\V[5]], \\AA[1], \\!."""
+    if not text:
+        return ""
+    s = text.replace("\x1b", "\\")
+    # 1. Nested bracket codes (e.g. \F1[\V[5]])
+    s = re.sub(r"\\[A-Za-z0-9_]+\[[^\]]*\[[^\]]*\][^\]]*\]", "", s)
+    # 2. Standard & numbered bracket / angle codes (\F1[k1], \AA[2], \FH[ON], \C[2], \n<Name>)
+    s = re.sub(r"\\[A-Za-z0-9_]+\[[^\]]*\]", "", s)
+    s = re.sub(r"\\[A-Za-z0-9_]+<[^>]*>", "", s)
+    # 3. Preserve word boundary if a pause code (\!, \., \|) sits directly between two words
+    s = re.sub(r"(?<=[A-Za-zА-Яа-яЁё0-9])\\[!|.](?=[A-Za-zА-Яа-яЁё0-9])", " ", s)
+    # 4. Remaining single-character escape codes (\!, \., \|, \{, \}, \^, \$, \<, \>)
+    s = re.sub(r"\\[A-Za-z{}|!^$.<>]", "", s)
+    return s
+
+
 def clean_tts_text(raw: str, has_known_speaker: bool, strip_speaker: bool) -> str:
     if not raw:
         return ""
     text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
 
-    # Remove any leftover RPG Maker control codes
-    text = re.sub(r"\\[A-Za-z]+\[[^\]]*\]", "", text)
-    text = re.sub(r"\\[A-Za-z]+<[^>]*>", "", text)
-    text = re.sub(r"\\[A-Za-z{}|!^$.<>]", "", text)
+    # Remove any leftover RPG Maker / plugin control codes
+    text = strip_rpgm_control_codes(text)
 
     if strip_speaker:
         lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
@@ -401,6 +434,7 @@ def clean_tts_text(raw: str, has_known_speaker: bool, strip_speaker: bool) -> st
     text = re.sub(r"^[「『«\"(（]+", "", text).strip()
     text = re.sub(r"[」』»\")）]+$", "", text).strip()
 
+    text = text.replace("～", "").replace("〜", "").replace("―", " - ")
     text = re.sub(r"[…・]{2,}", "...", text)
     text = re.sub(r"！+", "!", text)
     text = re.sub(r"？+", "?", text)
@@ -606,7 +640,7 @@ TRANS_CACHE_MAX = 600
 
 
 def needs_russian_translation(text: str) -> bool:
-    """Return True if text has Japanese/Chinese or mostly Latin characters and lacks Cyrillic."""
+    """Return True if text has Japanese/Chinese or Latin characters and lacks Cyrillic."""
     if not text:
         return False
     cyr = len(re.findall(r"[А-Яа-яЁё]", text))
@@ -614,7 +648,7 @@ def needs_russian_translation(text: str) -> bool:
     lat = len(re.findall(r"[A-Za-z]", text))
     if jp > 0:
         return True
-    if cyr == 0 and lat >= 3:
+    if cyr == 0 and lat >= 1:
         return True
     return False
 
@@ -861,18 +895,24 @@ def prefetch_worker_loop() -> None:
 
 
 def extract_clean_game_dialogue(raw_text: str, source: str) -> str:
-    """Prepare clean game dialogue text (strip speaker header line and RPG Maker control codes)."""
+    """Prepare clean game dialogue text (strip speaker header line and RPG Maker / plugin control codes)."""
     if not raw_text:
         return ""
     lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     if source == "first_line" and len(lines) >= 2:
         lines = lines[1:]
-    joined = "".join(ln.strip() for ln in lines if ln.strip())
-    cleaned = re.sub(r"\\[A-Za-z]+\[[^\]]*\]", "", joined)
-    cleaned = re.sub(r"\\[A-Za-z]+<[^>]*>", "", cleaned)
-    cleaned = re.sub(r"\\[A-Za-z{}|!^$.<>]", "", cleaned)
-    cleaned = cleaned.replace("\u3000", " ").strip()
-    return cleaned
+    # Strip control codes per line first, then join CJK lines tightly and Latin/Cyrillic lines with a space
+    cleaned_lines = [strip_rpgm_control_codes(ln).replace("\u3000", " ").strip() for ln in lines]
+    cleaned_lines = [ln for ln in cleaned_lines if ln]
+    joined = ""
+    for ln in cleaned_lines:
+        if not joined:
+            joined = ln
+        elif re.search(r"[\u3000-\u9fff\uff00-\uffef]$", joined) and re.search(r"^[\u3000-\u9fff\uff00-\uffef]", ln):
+            joined += ln
+        else:
+            joined += " " + ln
+    return re.sub(r"\s{2,}", " ", joined).strip()
 
 
 # -------------------- Game Hook Endpoints --------------------
@@ -904,6 +944,9 @@ def receive_speaker():
             "raw_text": raw_text,
             "updated_at": time.time(),
         })
+        # Once a game is actively sending dialogues, clear any "needs restart" auto-hook notices
+        if auto_hooked_games:
+            auto_hooked_games.clear()
 
     return jsonify({"ok": True, "speaker": canonical, "profile": profile})
 
@@ -968,6 +1011,9 @@ def _handle_direct_game_speak():
             "raw_text": raw_text,
             "updated_at": time.time(),
         })
+        # Once a game is actively sending dialogues, clear any "needs restart" auto-hook notices
+        if auto_hooked_games:
+            auto_hooked_games.clear()
 
     dialogue = extract_clean_game_dialogue(raw_text, source)
     has_known_speaker = canonical != "__NARRATOR__"

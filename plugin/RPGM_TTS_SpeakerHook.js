@@ -60,16 +60,30 @@
         if (!str) return "";
         return String(str)
             .replace(/\x1b/g, "\\")
-            .replace(/\\[A-Za-z]+\[[^\]]*\]/g, "")
-            .replace(/\\[A-Za-z]+<[^>]*>/g, "")
+            .replace(/\\[A-Za-z0-9_]+\[[^\]]*\[[^\]]*\][^\]]*\]/g, "")
+            .replace(/\\[A-Za-z0-9_]+\[[^\]]*\]/g, "")
+            .replace(/\\[A-Za-z0-9_]+<[^>]*>/g, "")
             .replace(/\\[A-Za-z{}|!^$.<>]/g, "")
             .trim();
+    }
+
+    function resolveInlineVariables(str) {
+        if (!str) return "";
+        try {
+            if (typeof $gameVariables !== "undefined" && $gameVariables) {
+                return String(str).replace(/\\v\[(\d+)\]/gi, (_, num) => {
+                    const v = $gameVariables.value(parseInt(num, 10));
+                    return v !== undefined && v !== null ? String(v) : "";
+                });
+            }
+        } catch (_) {}
+        return String(str);
     }
 
     function resolveInlineActors(str) {
         if (!str) return { text: "", actorId: null };
         let actorId = null;
-        const text = String(str).replace(/\\n\[(\d+)\]/gi, (_, num) => {
+        const text = resolveInlineVariables(str).replace(/\\n\[(\d+)\]/gi, (_, num) => {
             const id = parseInt(num, 10);
             if (actorId === null) actorId = id;
             return resolveActorName(id) || `Actor${id}`;
@@ -79,7 +93,7 @@
 
     function extractStandingSprite(text) {
         if (!text) return "";
-        const m = String(text).match(/\\F+\[([^\]]+)\]/);
+        const m = String(text).match(/\\F[F0-9]*\[([^\]]+)\]/i);
         return m ? m[1].trim() : "";
     }
 
@@ -126,7 +140,7 @@
                 line0Clean.length <= 28 &&
                 !/[。！？.!?「」『』]/.test(line0Clean);
 
-            if (line0LooksLikeName && (line1IsSpeech || line0Resolved.actorId !== null || /\\F+\[/.test(line0Raw))) {
+            if (line0LooksLikeName && (line1IsSpeech || line0Resolved.actorId !== null || /\\F[F0-9]*\[/i.test(line0Raw))) {
                 speaker = line0Clean;
                 actorId = line0Resolved.actorId;
                 source = "first_line";
@@ -172,7 +186,7 @@
             face: faceName ? `${faceName}:${faceIndex}` : "",
             source: source,
             is_thought: isThought,
-            raw_text: rawText,
+            raw_text: resolveInlineActors(rawText).text,
             timestamp: Date.now()
         };
     }
@@ -437,4 +451,22 @@
 
         _Window_Message_startMessage.call(this);
     };
+
+    // Also hook PhoneChatMessage live bubbles (MZ plugin command AddMessage) if present
+    if (typeof PluginManager !== "undefined" && typeof PluginManager.callCommand === "function") {
+        const _PluginManager_callCommand = PluginManager.callCommand;
+        PluginManager.callCommand = function (self, pluginName, commandName, args) {
+            try {
+                if (pluginName === "PhoneChatMessage" && commandName === "AddMessage" && args && args.text) {
+                    const txt = String(args.text).trim();
+                    if (txt) {
+                        const spType = String(args.speakerType || "other").toLowerCase();
+                        const speakerName = spType === "self" ? "Phone (Self)" : "Phone (Other)";
+                        speakViaRouter(detectSpeaker(txt, speakerName, "", 0));
+                    }
+                }
+            } catch (_) {}
+            return _PluginManager_callCommand.apply(this, arguments);
+        };
+    }
 })();
