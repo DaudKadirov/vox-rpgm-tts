@@ -84,6 +84,8 @@ export default function App() {
   } | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const extAudioRef = useRef<HTMLAudioElement | null>(null);
+  const extAudioCtxRef = useRef<AudioContext | null>(null);
   const toastTimer = useRef<number | null>(null);
 
   const notify = useCallback((msg: string) => {
@@ -135,6 +137,86 @@ export default function App() {
     const id = window.setInterval(refresh, 1400);
     return () => window.clearInterval(id);
   }, [refresh, refreshGames]);
+
+  // Real-time local audio playback stream for WOLF RPG Editor & universal clipboard games
+  useEffect(() => {
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource("/api/playback/stream");
+      es.onmessage = (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          if (data.stop) {
+            if (extAudioRef.current) {
+              extAudioRef.current.pause();
+              extAudioRef.current.currentTime = 0;
+            }
+            return;
+          }
+          if (!data.seq) return;
+          if (extAudioRef.current) {
+            try {
+              extAudioRef.current.pause();
+              extAudioRef.current.currentTime = 0;
+            } catch {
+              // ignore
+            }
+          }
+          const audio = new Audio(`/api/playback/audio/${data.seq}`);
+          extAudioRef.current = audio;
+          const speed = Math.max(0.5, Math.min(2.0, Number(data.speed) || 1.0));
+          const gainVal = Math.max(0, Math.min(3.0, Number(data.gain) || 1.0));
+          audio.playbackRate = speed;
+          try {
+            (audio as HTMLAudioElement & { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).preservesPitch = true;
+            (audio as HTMLAudioElement & { webkitPreservesPitch?: boolean }).webkitPreservesPitch = true;
+          } catch {
+            // ignore
+          }
+          if (gainVal > 1.01) {
+            try {
+              const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+              if (!extAudioCtxRef.current && Ctx) extAudioCtxRef.current = new Ctx();
+              const ctx = extAudioCtxRef.current;
+              if (ctx) {
+                if (ctx.state === "suspended") ctx.resume().catch(() => {});
+                const src = ctx.createMediaElementSource(audio);
+                const gain = ctx.createGain();
+                gain.gain.value = Math.min(3.0, gainVal);
+                src.connect(gain);
+                gain.connect(ctx.destination);
+                audio.volume = 1.0;
+              } else {
+                audio.volume = 1.0;
+              }
+            } catch {
+              audio.volume = 1.0;
+            }
+          } else {
+            audio.volume = Math.max(0, Math.min(1, gainVal));
+          }
+          audio.play().catch(() => {
+            fetch(`/api/playback/fallback/${data.seq}`, { method: "POST" }).catch(() => {});
+          });
+          refresh();
+        } catch {
+          // ignore malformed event
+        }
+      };
+    } catch {
+      // EventSource unavailable
+    }
+    return () => {
+      if (es) es.close();
+      if (extAudioRef.current) {
+        try {
+          extAudioRef.current.pause();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [refresh]);
 
   // Sync draft when selectedKey changes
   useEffect(() => {
@@ -305,7 +387,7 @@ export default function App() {
           <div className="brand-mark">VX</div>
           <div>
             <div className="brand-title">VOX Studio</div>
-            <div className="brand-sub">RPG Maker MV/MZ • Автоозвучка по персонажам</div>
+            <div className="brand-sub">RPG Maker MV/MZ • WOLF RPG • Автоозвучка по персонажам</div>
           </div>
         </div>
 
@@ -532,7 +614,7 @@ export default function App() {
                   <EmptyState
                     icon={<Mic size={22} />}
                     title="Реплик пока нет"
-                    description="Запусти любую подключённую игру RPG Maker MV/MZ и начни диалог — озвучка начнётся автоматически."
+                    description="Запусти любую подключённую игру RPG Maker MV/MZ или WOLF RPG Editor и начни диалог — озвучка начнётся автоматически."
                   />
                 ) : (
                   <div className="feed-list">
@@ -831,7 +913,7 @@ export default function App() {
             <div className="section-stack" style={{ marginTop: 16 }}>
               <div className="toolbar">
                 <div>
-                  <div style={{ fontSize: 15, fontWeight: 600 }}>Игры RPG Maker MV / MZ</div>
+                  <div style={{ fontSize: 15, fontWeight: 600 }}>Игры RPG Maker MV / MZ и WOLF RPG Editor</div>
                   <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
                     Новые игры подключаются автоматически при запуске, но здесь можно управлять ими вручную.
                   </div>
@@ -1068,8 +1150,8 @@ export default function App() {
 
                   <div className="switch-row">
                     <div className="switch-info">
-                      <strong>Авто-подключение новых RPG Maker игр</strong>
-                      <span>Фоновый вотчер сам ставит плагин при запуске любой новой MV/MZ игры</span>
+                      <strong>Авто-подключение новых игр (RPG Maker и WOLF RPG)</strong>
+                      <span>Фоновый вотчер сам подключает любую новую игру MV / MZ / WOLF RPG Editor при запуске</span>
                     </div>
                     <Switch
                       checked={settings.auto_hook_games ?? true}
@@ -1077,6 +1159,21 @@ export default function App() {
                         await saveSettings({ auto_hook_games: checked });
                         await refresh();
                         notify(checked ? "Авто-вотчер включён" : "Авто-вотчер выключен");
+                      }}
+                    />
+                  </div>
+
+                  <div className="switch-row">
+                    <div className="switch-info">
+                      <strong>Озвучивать буфер обмена для любых игр / VN / Textractor</strong>
+                      <span>Подключённые WOLF RPG игры работают сами; этот тумблер включает перехват для любых других игр</span>
+                    </div>
+                    <Switch
+                      checked={settings.clipboard_tts ?? false}
+                      onCheckedChange={async (checked) => {
+                        await saveSettings({ clipboard_tts: checked });
+                        await refresh();
+                        notify(checked ? "Перехват буфера обмена включён" : "Перехват буфера обмена выключен");
                       }}
                     />
                   </div>

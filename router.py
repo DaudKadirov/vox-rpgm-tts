@@ -3,12 +3,18 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import queue
 import re
 import socket
 import threading
 import time
 from collections import Counter, OrderedDict, deque
 from pathlib import Path
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -19,8 +25,17 @@ from flask_cors import CORS
 # Force IPv4 for outbound HTTP (prevents random IPv6 stall on Google Translate)
 urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
 
-from install_plugin import PLUGIN_NAME, find_js_dir, install as install_game_plugin, uninstall as uninstall_game_plugin
+from install_plugin import (
+    PLUGIN_NAME,
+    detect_game_engine,
+    find_js_dir,
+    has_game_backup,
+    install as install_game_plugin,
+    is_game_hooked,
+    uninstall as uninstall_game_plugin,
+)
 from silero_engine import SILERO_VOICES, silero_engine
+from wolf_reader import wolf_memory_watcher_loop
 
 BASE_DIR = Path(__file__).resolve().parent
 VOICES_FILE = BASE_DIR / "voices.json"
@@ -254,7 +269,11 @@ def infer_gender(name: str, face: str = "", sprite: str = "", raw_text: str = ""
 
     # Romanized Japanese / Western common female first-name endings (low confidence)
     if first_word and re.fullmatch(r"[a-z\-]+", first_word) and len(first_word) >= 3:
-        if (first_word.endswith("ko") and not first_word.endswith("hiko")) or re.search(r"(na|la|ia|ie|ina|ana|isa|esa|elle|ette|lily|aya)$", first_word):
+        if (
+            (first_word.endswith("ko") and not first_word.endswith("hiko"))
+            or (first_word.endswith("ka") and first_word not in ("taka", "tanaka", "osaka"))
+            or re.search(r"(na|la|ia|ie|ina|ana|isa|esa|elle|ette|lily|aya)$", first_word)
+        ):
             return "F", False
 
     # Katakana common female name endings (very rough fallback, non-confident so speech can refine it)
@@ -371,19 +390,21 @@ def extract_speaker_from_translated_text(raw: str) -> str | None:
 
 
 def strip_rpgm_control_codes(text: str) -> str:
-    """Strip RPG Maker MV/MZ & plugin escape codes including numbered ones like \\F1[k1], \\F2[\\V[5]], \\AA[1], \\!."""
+    """Strip RPG Maker MV/MZ, WOLF RPG Editor & plugin escape codes (\\F1[k1], \\cself[1], \\r[kanji,ruby], \\!, \\@)."""
     if not text:
         return ""
     s = text.replace("\x1b", "\\")
+    # 0. Preserve WOLF RPG Editor furigana/ruby base text: \r[漢字,かんじ] -> 漢字
+    s = re.sub(r"\\r\[([^,\]]+),[^\]]*\]", r"\1", s, flags=re.I)
     # 1. Nested bracket codes (e.g. \F1[\V[5]])
     s = re.sub(r"\\[A-Za-z0-9_]+\[[^\]]*\[[^\]]*\][^\]]*\]", "", s)
-    # 2. Standard & numbered bracket / angle codes (\F1[k1], \AA[2], \FH[ON], \C[2], \n<Name>)
+    # 2. Standard & numbered bracket / angle codes (\F1[k1], \AA[2], \FH[ON], \C[2], \cself[0], \n<Name>)
     s = re.sub(r"\\[A-Za-z0-9_]+\[[^\]]*\]", "", s)
     s = re.sub(r"\\[A-Za-z0-9_]+<[^>]*>", "", s)
-    # 3. Preserve word boundary if a pause code (\!, \., \|) sits directly between two words
-    s = re.sub(r"(?<=[A-Za-zА-Яа-яЁё0-9])\\[!|.](?=[A-Za-zА-Яа-яЁё0-9])", " ", s)
-    # 4. Remaining single-character escape codes (\!, \., \|, \{, \}, \^, \$, \<, \>)
-    s = re.sub(r"\\[A-Za-z{}|!^$.<>]", "", s)
+    # 3. Preserve word boundary if a pause code (\!, \., \|, \@) sits directly between two words
+    s = re.sub(r"(?<=[A-Za-zА-Яа-яЁё0-9])\\[!|.@](?=[A-Za-zА-Яа-яЁё0-9])", " ", s)
+    # 4. Remaining single-character escape codes (\!, \., \|, \{, \}, \^, \$, \<, \>, \@, \-)
+    s = re.sub(r"\\[A-Za-z{}|!^$.<>@\-]", "", s)
     return s
 
 
@@ -600,28 +621,25 @@ def check_and_autohook_running_games() -> None:
         key = str(game_dir).lower()
         if key in seen_game_dirs:
             continue
-        # Check if this directory is an RPG Maker MV/MZ game
-        try:
-            js_dir = find_js_dir(game_dir)
-        except FileNotFoundError:
+        engine = detect_game_engine(game_dir)
+        if not engine:
             seen_game_dirs.add(key)
             continue
 
         seen_game_dirs.add(key)
-        plugins_js = js_dir / "plugins.js"
-        plugin_file = js_dir / "plugins" / f"{PLUGIN_NAME}.js"
         try:
-            already = plugin_file.exists() and PLUGIN_NAME in plugins_js.read_text(encoding="utf-8", errors="ignore")
+            already = is_game_hooked(game_dir, engine)
             if not already:
                 install_game_plugin(game_dir)
                 info = {
                     "game_dir": str(game_dir),
+                    "engine": engine,
                     "time": time.strftime("%H:%M:%S"),
                     "status": "newly_hooked",
                 }
                 with state_lock:
                     auto_hooked_games.insert(0, info)
-                print(f"[AUTO-HOOK] Installed {PLUGIN_NAME} into newly detected RPGM game: {game_dir}")
+                print(f"[AUTO-HOOK] Hooked newly detected {engine} game: {game_dir}")
         except Exception as e:
             print(f"[AUTO-HOOK] Skipped {game_dir}: {e}")
 
@@ -633,6 +651,411 @@ def watcher_loop() -> None:
         except Exception:
             pass
         time.sleep(3.0)
+
+
+# -------------------- Local Audio Playback Bus (for WOLF RPG Editor / Clipboard / External Games) --------------------
+
+playback_lock = threading.Lock()
+playback_seq = 0
+playback_store: OrderedDict[int, dict] = OrderedDict()
+playback_subscribers: list[queue.Queue] = []
+
+external_speak_lock = threading.Lock()
+external_speak_seq = 0
+last_external_body = ""
+last_external_time = 0.0
+
+
+def _play_winsound_wav(audio_bytes: bytes) -> None:
+    if winsound is None or not audio_bytes:
+        return
+    try:
+        winsound.PlaySound(None, winsound.SND_PURGE)
+        winsound.PlaySound(audio_bytes, winsound.SND_MEMORY | winsound.SND_ASYNC)
+    except Exception:
+        pass
+
+
+def emit_local_playback(audio_bytes: bytes, mime: str, gain: float, speed: float, speaker: str) -> int:
+    global playback_seq
+    with playback_lock:
+        playback_seq += 1
+        seq = playback_seq
+        playback_store[seq] = {
+            "bytes": audio_bytes,
+            "mime": mime,
+            "gain": gain,
+            "speed": speed,
+            "speaker": speaker,
+        }
+        while len(playback_store) > 8:
+            playback_store.popitem(last=False)
+        subs = list(playback_subscribers)
+
+    if subs:
+        ev = {"seq": seq, "gain": round(gain, 2), "speed": round(speed, 2), "speaker": speaker}
+        for q in subs:
+            try:
+                q.put_nowait(ev)
+            except queue.Full:
+                pass
+    elif mime == "audio/wav":
+        _play_winsound_wav(audio_bytes)
+    return seq
+
+
+def stop_local_playback() -> None:
+    if winsound is not None:
+        try:
+            winsound.PlaySound(None, winsound.SND_PURGE)
+        except Exception:
+            pass
+    with playback_lock:
+        subs = list(playback_subscribers)
+    for q in subs:
+        try:
+            q.put_nowait({"stop": True})
+        except queue.Full:
+            pass
+
+
+# -------------------- Win32 Smart Clipboard Watcher (WOLF RPG Editor & Universal VN/Textractor) --------------------
+
+_NON_SPEAKER_FIRST_WORDS = {
+    "the", "you", "it", "this", "that", "these", "those", "we", "i", "a", "an",
+    "if", "when", "while", "but", "and", "or", "so", "in", "on", "at", "to", "for",
+    "of", "from", "with", "my", "your", "our", "their", "his", "her", "there", "here",
+    "please", "press", "save", "load", "item", "obtained", "found", "received",
+}
+
+
+def parse_external_dialogue(raw_text: str) -> tuple[str, str, str]:
+    """Parse speaker + dialogue body from WOLF RPG Editor / clipboard text.
+    Returns (speaker_key, dialogue_body, source)."""
+    if not raw_text:
+        return "__NARRATOR__", "", "clipboard"
+
+    cleaned_raw = strip_rpgm_control_codes(raw_text.replace("\r\n", "\n").replace("\r", "\n"))
+    lines = [ln.strip() for ln in cleaned_raw.split("\n") if ln.strip()]
+    if not lines:
+        return "__NARRATOR__", "", "clipboard"
+
+    first = lines[0]
+
+    # 1. Bracket prefix: 【Aika】... or [Aika] ...
+    m_br = re.match(r"^[【\[]([^】\]]{1,26})[】\]]\s*(.*)$", first)
+    if m_br:
+        sp = m_br.group(1).strip()
+        rest_lines = ([m_br.group(2).strip()] if m_br.group(2).strip() else []) + lines[1:]
+        return sp or "__NARRATOR__", "\n".join(rest_lines), "clip_bracket"
+
+    # 2. Colon prefix on line 1: Aika: ... or 愛華：...
+    m_col = re.match(r"^([^:：«\"「『（(.!?。！？]{1,24})\s*[:：]\s*(.+)$", first)
+    if m_col and len(m_col.group(1).split()) <= 3:
+        sp = m_col.group(1).strip()
+        rest_lines = [m_col.group(2).strip()] + lines[1:]
+        return sp or "__NARRATOR__", "\n".join(rest_lines), "clip_colon"
+
+    # 3. Multi-line speaker header (common in WOLF RPG Editor, e.g. "Aika\nYou and I, inheritors of Hinamiya...")
+    if len(lines) >= 2:
+        second = lines[1]
+        words = first.split()
+        first_word_low = re.sub(r"[^a-z]", "", words[0].lower()) if words else ""
+        first_looks_like_name = (
+            1 <= len(first) <= 26
+            and len(words) <= 3
+            and not re.search(r"[.!?。！？,，;:「」『』()（）\"«»]", first)
+            and first_word_low not in _NON_SPEAKER_FIRST_WORDS
+        )
+        second_starts_quote = bool(re.match(r"^[「『（(\"«'—―]", second))
+        second_starts_new_sentence = bool(
+            re.match(r"^[A-ZА-ЯЁ\u3040-\u30ff\u4e00-\u9fff\.…]", second)
+        )
+        if first_looks_like_name and (second_starts_quote or second_starts_new_sentence):
+            return first, "\n".join(lines[1:]), "clip_first_line"
+
+    return "__NARRATOR__", "\n".join(lines), "clipboard"
+
+
+def _setup_win32_clip_api():
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.GetClipboardSequenceNumber.restype = wt.DWORD
+    user32.GetClipboardOwner.restype = wt.HWND
+    user32.GetForegroundWindow.restype = wt.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wt.DWORD
+    user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.OpenClipboard.argtypes = [wt.HWND]
+    user32.OpenClipboard.restype = wt.BOOL
+    user32.CloseClipboard.restype = wt.BOOL
+    user32.IsClipboardFormatAvailable.argtypes = [wt.UINT]
+    user32.IsClipboardFormatAvailable.restype = wt.BOOL
+    user32.GetClipboardData.argtypes = [wt.UINT]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = wt.BOOL
+    kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    kernel32.OpenProcess.restype = wt.HANDLE
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.CloseHandle.restype = wt.BOOL
+    kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+    kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+    return user32, kernel32
+
+
+def _get_hwnd_exe_and_title(user32, kernel32, hwnd) -> tuple[Path | None, str]:
+    if not hwnd:
+        return None, ""
+    pid = wt.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    title_buf = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(hwnd, title_buf, len(title_buf))
+    title = title_buf.value.strip()
+    if not pid.value:
+        return None, title
+    hproc = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not hproc:
+        return None, title
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wt.DWORD(len(buf))
+        if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+            return Path(buf.value), title
+    finally:
+        kernel32.CloseHandle(hproc)
+    return None, title
+
+
+def _read_clipboard_text(user32, kernel32) -> str | None:
+    CF_UNICODETEXT = 13
+    if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+        return None
+    opened = False
+    for _ in range(4):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.015)
+    if not opened:
+        return None
+    try:
+        hdata = user32.GetClipboardData(CF_UNICODETEXT)
+        if not hdata:
+            return None
+        ptr = kernel32.GlobalLock(hdata)
+        if not ptr:
+            return None
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(hdata)
+    finally:
+        user32.CloseClipboard()
+
+
+def _is_ignored_clipboard_text(text: str) -> bool:
+    s = text.strip()
+    if not s or len(s) > 1200:
+        return True
+    if re.match(r"^(https?://|ftp://|file://|[A-Za-z]:\\|\\\\)", s, re.I):
+        return True
+    if s.startswith(("{", "[")) and s.endswith(("}", "]")) and '"' in s:
+        return True
+    if not re.search(r"[A-Za-zА-Яа-яЁё0-9\u3040-\u30ff\u4e00-\u9fff]", s):
+        return True
+    return False
+
+
+def speak_external_dialogue(
+    raw_text: str,
+    game_title: str = "",
+    source_tag: str = "clipboard",
+    explicit_speaker: str = "",
+) -> None:
+    global external_speak_seq, live_requests_in_flight, last_external_body, last_external_time
+    if explicit_speaker:
+        raw_speaker = explicit_speaker.strip()
+        body_text = raw_text.strip()
+        parsed_source = source_tag
+    else:
+        raw_speaker, body_text, parsed_source = parse_external_dialogue(raw_text)
+    if not body_text.strip():
+        return
+
+    norm_body = re.sub(r"\s+", " ", body_text).strip()
+    now = time.time()
+    with external_speak_lock:
+        if norm_body == last_external_body and (now - last_external_time) < 1.5:
+            return
+        last_external_body = norm_body
+        last_external_time = now
+        external_speak_seq += 1
+        my_seq = external_speak_seq
+
+    with live_count_lock:
+        live_requests_in_flight += 1
+    try:
+        with state_lock:
+            settings = dict(config.get("settings", {}))
+            canonical = resolve_canonical_speaker(config, game_title, raw_speaker, None, "")
+            profile = dict(ensure_character_profile(canonical, raw_text=raw_text))
+            current_speaker_state.update({
+                "game_title": game_title,
+                "speaker": canonical,
+                "raw_speaker": raw_speaker,
+                "actor_id": None,
+                "sprite": "",
+                "face": "",
+                "source": parsed_source or source_tag,
+                "is_thought": bool(re.match(r"^[（(]", body_text.strip())),
+                "raw_text": raw_text,
+                "updated_at": time.time(),
+            })
+            if auto_hooked_games:
+                auto_hooked_games.clear()
+
+        dialogue = extract_clean_game_dialogue(body_text, "external")
+        has_known_speaker = canonical != "__NARRATOR__"
+        cleaned_src = clean_tts_text(dialogue, has_known_speaker, bool(settings.get("strip_speaker_name", True)))
+
+        is_muted = bool(profile.get("muted", False)) or (
+            canonical == "__NARRATOR__" and bool(settings.get("mute_narrator", False))
+        )
+        if is_muted or not cleaned_src:
+            with state_lock:
+                history_log.appendleft({
+                    "time": time.strftime("%H:%M:%S"),
+                    "speaker": canonical,
+                    "display_name": profile.get("display_name", canonical),
+                    "sprite": "",
+                    "raw_input": raw_text,
+                    "spoken_text": "",
+                    "voice": profile.get("voice", ""),
+                    "speed": profile.get("speed", 1.0),
+                    "pitch": profile.get("pitch", "+0Hz"),
+                    "muted": True,
+                })
+            stop_local_playback()
+            return
+
+        if my_seq != external_speak_seq:
+            return
+
+        if bool(settings.get("auto_translate", True)):
+            spoken_ru = translate_to_russian(cleaned_src)
+            spoken_ru = clean_tts_text(spoken_ru, has_known_speaker, False)
+        else:
+            spoken_ru = cleaned_src
+
+        if my_seq != external_speak_seq:
+            return
+
+        global_mult = float(settings.get("global_speed_mult", 1.0) or 1.0)
+        tts_volume = max(0.0, min(3.0, float(settings.get("tts_volume", 1.8))))
+        engine = settings.get("tts_engine", "silero")
+        final_speed = max(0.5, min(2.0, float(profile.get("speed", 1.0)) * global_mult))
+        final_voice = profile.get("voice", "silero:baya")
+        final_pitch = profile.get("pitch", "+0Hz")
+
+        with state_lock:
+            history_log.appendleft({
+                "time": time.strftime("%H:%M:%S"),
+                "speaker": canonical,
+                "display_name": profile.get("display_name", canonical),
+                "sprite": "",
+                "raw_input": cleaned_src,
+                "spoken_text": spoken_ru,
+                "voice": final_voice,
+                "speed": round(final_speed, 2),
+                "pitch": final_pitch,
+                "muted": not spoken_ru,
+            })
+
+        if not spoken_ru:
+            return
+
+        audio_bytes, mime = synthesize_audio(spoken_ru, final_voice, final_speed, final_pitch, "mp3")
+        if not audio_bytes or my_seq != external_speak_seq:
+            return
+
+        using_silero = (engine == "silero" and silero_engine.is_available)
+        game_gain = 1.0 if using_silero else tts_volume
+        game_speed = final_speed if using_silero else 1.0
+        emit_local_playback(audio_bytes, mime, game_gain, game_speed, profile.get("display_name", canonical))
+    except Exception as e:
+        app.logger.error(f"External speak error: {e}")
+    finally:
+        with live_count_lock:
+            live_requests_in_flight = max(0, live_requests_in_flight - 1)
+
+
+def clipboard_watcher_loop() -> None:
+    """Zero-CPU Win32 clipboard sequence watcher for WOLF RPG Editor (MainText_to_ClipBoard=1) & universal clipboard TTS."""
+    if os.name != "nt":
+        return
+    try:
+        user32, kernel32 = _setup_win32_clip_api()
+    except Exception:
+        return
+
+    wolf_dir_cache: dict[str, tuple[bool, float]] = {}
+
+    def _is_active_wolf_dir(exe_path: Path | None) -> bool:
+        if not exe_path:
+            return False
+        d = exe_path.parent
+        key = str(d).lower()
+        now = time.time()
+        cached = wolf_dir_cache.get(key)
+        if cached and now - cached[1] < 10.0:
+            return cached[0]
+        ok = detect_game_engine(d) == "WOLF" and is_game_hooked(d, "WOLF")
+        wolf_dir_cache[key] = (ok, now)
+        return ok
+
+    last_seq = user32.GetClipboardSequenceNumber()
+    last_text = ""
+    last_time = 0.0
+
+    while True:
+        try:
+            seq = user32.GetClipboardSequenceNumber()
+            if seq != last_seq:
+                last_seq = seq
+                with state_lock:
+                    global_clip_on = bool(config.get("settings", {}).get("clipboard_tts", False))
+
+                owner_exe, owner_title = _get_hwnd_exe_and_title(user32, kernel32, user32.GetClipboardOwner())
+                fg_exe, fg_title = _get_hwnd_exe_and_title(user32, kernel32, user32.GetForegroundWindow())
+
+                is_wolf = _is_active_wolf_dir(owner_exe) or _is_active_wolf_dir(fg_exe)
+                if is_wolf or global_clip_on:
+                    # Never voice our own VOX Studio clipboard operations
+                    cur_exe = (fg_exe or owner_exe)
+                    if cur_exe and cur_exe.name.lower() in ("vox studio.exe", "pythonw.exe"):
+                        time.sleep(0.05)
+                        continue
+                    text = _read_clipboard_text(user32, kernel32)
+                    now = time.time()
+                    if text and not _is_ignored_clipboard_text(text):
+                        norm = text.strip()
+                        if norm != last_text or (now - last_time) > 1.5:
+                            last_text = norm
+                            last_time = now
+                            src_exe = owner_exe if _is_active_wolf_dir(owner_exe) else fg_exe
+                            game_title = (src_exe.parent.name if src_exe else "") or fg_title or owner_title or "Clipboard"
+                            threading.Thread(
+                                target=speak_external_dialogue,
+                                args=(norm, game_title, "wolf_clipboard" if is_wolf else "clipboard"),
+                                daemon=True,
+                            ).start()
+        except Exception:
+            pass
+        time.sleep(0.05)
 
 
 translation_cache: OrderedDict[str, str] = OrderedDict()
@@ -1213,22 +1636,17 @@ def scan_rpgm_games() -> list[dict]:
         for dirpath, dirnames, _ in os.walk(root):
             p = Path(dirpath)
             rel = len(p.relative_to(root).parts)
-            is_mz = (p / "js" / "plugins.js").exists()
-            is_mv = (p / "www" / "js" / "plugins.js").exists()
-            if is_mz or is_mv:
+            engine = detect_game_engine(p)
+            if engine:
                 key = str(p).lower()
                 if key not in seen:
                     seen.add(key)
-                    js_dir = (p / "js") if is_mz else (p / "www" / "js")
-                    pjs = js_dir / "plugins.js"
-                    pfile = js_dir / "plugins" / f"{PLUGIN_NAME}.js"
-                    hooked = pfile.exists() and PLUGIN_NAME in pjs.read_text(encoding="utf-8", errors="ignore")
                     found.append({
                         "path": str(p),
                         "name": p.name,
-                        "engine": "MZ" if is_mz else "MV",
-                        "hooked": hooked,
-                        "has_backup": (js_dir / "plugins.js.tts_backup").exists(),
+                        "engine": engine,
+                        "hooked": is_game_hooked(p, engine),
+                        "has_backup": has_game_backup(p, engine),
                     })
                 dirnames[:] = []
                 continue
@@ -1241,23 +1659,76 @@ def scan_rpgm_games() -> list[dict]:
         p = Path(g)
         key = str(p).lower()
         if p.exists() and key not in seen:
-            try:
-                js_dir = find_js_dir(p)
-                pjs = js_dir / "plugins.js"
-                pfile = js_dir / "plugins" / f"{PLUGIN_NAME}.js"
-                hooked = pfile.exists() and PLUGIN_NAME in pjs.read_text(encoding="utf-8", errors="ignore")
+            engine = detect_game_engine(p)
+            if engine:
                 found.append({
                     "path": str(p),
                     "name": p.name,
-                    "engine": "MZ" if js_dir.parent == p else "MV",
-                    "hooked": hooked,
-                    "has_backup": (js_dir / "plugins.js.tts_backup").exists(),
+                    "engine": engine,
+                    "hooked": is_game_hooked(p, engine),
+                    "has_backup": has_game_backup(p, engine),
                 })
                 seen.add(key)
-            except Exception:
-                pass
     found.sort(key=lambda x: x["name"].lower())
     return found
+
+
+@app.route("/api/playback/stream", methods=["GET"])
+def api_playback_stream():
+    """Server-Sent Events stream pushing locally synthesized audio (WOLF RPG / Clipboard) straight to VOX Studio UI."""
+    q: queue.Queue = queue.Queue(maxsize=16)
+    with playback_lock:
+        playback_subscribers.append(q)
+
+    def _gen():
+        try:
+            yield ": connected\n\n"
+            while True:
+                try:
+                    ev = q.get(timeout=15.0)
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+        finally:
+            with playback_lock:
+                if q in playback_subscribers:
+                    playback_subscribers.remove(q)
+
+    return Response(
+        _gen(),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.route("/api/playback/audio/<int:seq>", methods=["GET"])
+def api_playback_audio(seq: int):
+    with playback_lock:
+        item = playback_store.get(seq)
+    if not item:
+        return Response(b"", status=404)
+    return Response(
+        item["bytes"],
+        mimetype=item["mime"],
+        headers={"Content-Length": str(len(item["bytes"])), "Cache-Control": "no-store"},
+    )
+
+
+@app.route("/api/playback/fallback/<int:seq>", methods=["POST"])
+def api_playback_fallback(seq: int):
+    """Native Windows winsound fallback if WebView2 autoplay ever rejects."""
+    with playback_lock:
+        item = playback_store.get(seq)
+    if item and item["mime"] == "audio/wav":
+        _play_winsound_wav(item["bytes"])
+        return jsonify({"ok": True})
+    return jsonify({"ok": False}), 404
+
+
+@app.route("/api/playback/stop", methods=["POST"])
+def api_playback_stop():
+    stop_local_playback()
+    return jsonify({"ok": True})
 
 
 @app.route("/api/games", methods=["GET"])
@@ -1397,6 +1868,8 @@ def api_save_settings():
             silero_engine.warmup_async()
         if "auto_hook_games" in data:
             st["auto_hook_games"] = bool(data["auto_hook_games"])
+        if "clipboard_tts" in data:
+            st["clipboard_tts"] = bool(data["clipboard_tts"])
         if "auto_translate" in data:
             st["auto_translate"] = bool(data["auto_translate"])
         if "tts_volume" in data:
@@ -1427,18 +1900,31 @@ def api_test_voice():
         return jsonify({"error": str(e)}), 502
 
 
+def start_wolf_memory_watcher() -> None:
+    def _on_wolf_dialogue(speaker: str, body: str, game_title: str) -> None:
+        threading.Thread(
+            target=speak_external_dialogue,
+            args=(body, game_title, "wolf_memory", speaker),
+            daemon=True,
+        ).start()
+
+    threading.Thread(target=wolf_memory_watcher_loop, args=(_on_wolf_dialogue,), daemon=True).start()
+
+
 if __name__ == "__main__":
     if config.get("settings", {}).get("tts_engine", "silero") == "silero":
         silero_engine.warmup_async()
-    # Start background RPG Maker auto-watcher and upcoming-dialogue prefetcher
+    # Start background game auto-watcher, clipboard watcher, WolfRPG memory watcher, and prefetcher
     threading.Thread(target=watcher_loop, daemon=True).start()
+    threading.Thread(target=clipboard_watcher_loop, daemon=True).start()
+    start_wolf_memory_watcher()
     threading.Thread(target=prefetch_worker_loop, daemon=True).start()
 
     print("=" * 64)
-    print(f" RPG Maker Universal TTS Router running on http://127.0.0.1:{ROUTER_PORT}")
+    print(f" VOX Studio Universal TTS Router running on http://127.0.0.1:{ROUTER_PORT}")
     print(f" Web Dashboard:        http://127.0.0.1:{ROUTER_PORT}/")
     print(f" Direct Game Endpoint: http://127.0.0.1:{ROUTER_PORT}/speak")
     print(f" LunaTranslator URL:   http://127.0.0.1:{ROUTER_PORT}/v1/audio/speech")
-    print(f" Game Auto-Watcher:    ACTIVE (hooks any RPG Maker MV/MZ game)")
+    print(f" Game Auto-Watcher:    ACTIVE (RPG Maker MV/MZ + WOLF RPG Editor)")
     print("=" * 64)
     app.run(host="127.0.0.1", port=ROUTER_PORT, threaded=True, use_reloader=False)

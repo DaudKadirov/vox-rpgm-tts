@@ -35,6 +35,7 @@ export interface AppSettings {
   strip_speaker_name: boolean;
   mute_narrator: boolean;
   auto_hook_games: boolean;
+  clipboard_tts?: boolean;
   auto_translate: boolean;
   tts_volume: number;
   duck_bgm?: boolean;
@@ -72,7 +73,7 @@ export interface RouterState {
 export interface GameEntry {
   path: string;
   name: string;
-  engine: "MZ" | "MV";
+  engine: "MZ" | "MV" | "WOLF";
   hooked: boolean;
   has_backup: boolean;
 }

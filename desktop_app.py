@@ -51,6 +51,8 @@ def start_router_in_thread() -> None:
     if router.config.get("settings", {}).get("tts_engine", "silero") == "silero":
         router.silero_engine.warmup_async()
     threading.Thread(target=router.watcher_loop, daemon=True).start()
+    threading.Thread(target=router.clipboard_watcher_loop, daemon=True).start()
+    router.start_wolf_memory_watcher()
     threading.Thread(target=router.prefetch_worker_loop, daemon=True).start()
 
     def _serve():
@@ -102,6 +104,8 @@ class DesktopApi:
 
 
 def main() -> None:
+    # Allow WebView2 to play local TTS audio (WOLF RPG / Clipboard mode) without requiring an initial click
+    os.environ.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--autoplay-policy=no-user-gesture-required")
     edge_proc = start_edge_backend()
     start_router_in_thread()
 
@@ -111,7 +115,7 @@ def main() -> None:
             break
         time.sleep(0.1)
 
-    title = "VOX Studio — RPG Maker TTS"
+    title = "VOX Studio — Game TTS"
     api = DesktopApi()
     window = webview.create_window(
         title=title,

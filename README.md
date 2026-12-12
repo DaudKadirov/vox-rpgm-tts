@@ -1,8 +1,8 @@
-# VOX Studio — Real-Time Multi-Character AI Voiceover (TTS) for RPG Maker MV / MZ
+# VOX Studio — Real-Time Multi-Character AI Voiceover (TTS) for RPG Maker MV / MZ & WOLF RPG Editor
 
 **English** | **[Русская версия (README.ru.md)](README.ru.md)**
 
-**VOX Studio** is a native Windows desktop application (built with [Arc UI](https://uiarc.dev) + `pywebview`) that adds **instant, multi-character neural voiceover (TTS)** to **any RPG Maker MV or RPG Maker MZ game**.
+**VOX Studio** is a native Windows desktop application (built with [Arc UI](https://uiarc.dev) + `pywebview`) that adds **instant, multi-character neural voiceover (TTS)** to **any RPG Maker MV / MZ or WOLF RPG Editor (v3 / Pro) game** — plus universal clipboard TTS for visual novels & Textractor.
 
 It works **completely standalone** (automatically translating Japanese or English game dialogue into Russian before speaking) and is also 100% compatible with **MTool**, **LunaTranslator**, and fan translations.
 
@@ -26,8 +26,10 @@ It works **completely standalone** (automatically translating Japanese or Englis
   - **Up to 300% Voice Boost** with peak normalization and soft `tanh` limiter (no clipping).
   - **Automatic BGM Ducking:** smoothly lowers game background music to 30% while a character speaks and restores it immediately afterward.
   - **Instant Interruption:** clicking to the next dialogue box immediately cancels the previous line so voices never overlap.
-- **Zero-Config Auto-Watcher for RPG Maker MV / MZ:**
-  - Silently detects any running RPG Maker MV/MZ game in the background and installs `RPGM_TTS_SpeakerHook.js` with an automatic `plugins.js.tts_backup`, displaying a restart notice in the Live tab.
+- **Zero-Config Auto-Watcher for RPG Maker MV / MZ & WOLF RPG Editor:**
+  - **RPG Maker MV / MZ:** silently detects any running game and installs `RPGM_TTS_SpeakerHook.js` with an automatic `plugins.js.tts_backup`, displaying a restart notice in the Live tab.
+  - **WOLF RPG Editor (v3 / Pro — `GamePro.exe` / `Game.exe`):** supports **both** standard message boxes (via `Game.ini` `MainText_to_ClipBoard=1` with `Game.ini.tts_backup`) **and** custom picture-based dialogue boxes via a zero-injection, read-only Win32 memory reader (`wolf_reader.py`) that decodes live `CPicture` text layers and pairs speaker name + dialogue body automatically — no DLL injection, no OCR!
+  - **Universal Clipboard Mode:** optional Settings toggle to voice dialogues copied from any other game, visual novel, or Textractor directly through VOX Studio's local SSE audio player.
 
 ---
 
